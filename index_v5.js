@@ -13512,10 +13512,15 @@ window.openInvoiceSuccessModal = function(invoiceRecord) {
   }
   const syncEl = document.getElementById("modal-success-sync-status");
   if (syncEl) {
-    const isOffline = (typeof navigator !== "undefined" && navigator.onLine === false) || invoiceRecord._offlinePending === true;
-    syncEl.textContent = isOffline
-      ? "Saved on this device — will sync when online"
-      : "Saved & synced to cloud";
+    if (invoiceRecord._cloudConfirmed === true) {
+      syncEl.textContent = "Saved & synced to cloud";
+    } else if (invoiceRecord._offlinePending === true || invoiceRecord._queued === true) {
+      syncEl.textContent = "Saved on this device — pending cloud sync";
+    } else if (invoiceRecord._syncFailed === true) {
+      syncEl.textContent = "Sync failed — please retry when online";
+    } else {
+      syncEl.textContent = "Saved locally — pending cloud confirmation";
+    }
   }
 
   // Track Google Ads Conversion for New Invoice Creation / Purchase
@@ -13540,37 +13545,36 @@ window.openInvoiceSuccessModal = function(invoiceRecord) {
     autoNextNotice.style.display = "none";
   }
 
-  // Instant keyboard advance: pressing Enter, Space, or Escape immediately starts the next bill (0s wait)
+  // Keyboard handling: only Escape closes modal; Enter/Space never hijack focused buttons
   if (window._successModalKeyHandler) {
     window.removeEventListener("keydown", window._successModalKeyHandler);
     window._successModalKeyHandler = null;
   }
   window._successModalKeyHandler = function(e) {
-    if (e.key === "Enter" || e.key === " " || e.key === "Escape") {
+    if (e.key === "Escape") {
       e.preventDefault();
       window.closeInvoiceSuccessModal(false);
     }
   };
   window.addEventListener("keydown", window._successModalKeyHandler);
 
-  if (invoiceModalAutoTimer) clearInterval(invoiceModalAutoTimer);
-  invoiceModalAutoTimer = setInterval(() => {
-    invoiceModalAutoRemaining--;
-    if (autoNextNotice && invoiceModalAutoRemaining > 0) {
-      autoNextNotice.innerHTML = `<div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-        <span><i class="fa-solid fa-bolt text-teal"></i> Next bill starting in <strong>${invoiceModalAutoRemaining}s</strong>... (or press <strong>Enter</strong>)</span>
-        <div style="display: flex; gap: 6px;">
-          <button type="button" onclick="closeInvoiceSuccessModal(false)" style="background: #059669; color: #fff; border: none; padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 11.5px; cursor: pointer;">⚡ Next Now (Enter)</button>
-          <button type="button" onclick="cancelInvoiceAutoAdvance(event)" style="background: #fff; color: #475569; border: 1px solid #cbd5e1; padding: 4px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;">Stay on Bill</button>
-        </div>
-      </div>`;
-    }
-    if (invoiceModalAutoRemaining <= 0) {
-      clearInterval(invoiceModalAutoTimer);
-      invoiceModalAutoTimer = null;
-      window.closeInvoiceSuccessModal(false);
-    }
-  }, 1000);
+  if (invoiceModalAutoTimer) {
+    clearInterval(invoiceModalAutoTimer);
+    invoiceModalAutoTimer = null;
+  }
+  // Auto-advance is OFF by default; only runs if explicitly enabled by owner in settings
+  if (globalSettings && globalSettings.autoAdvanceNextInvoice === true) {
+    invoiceModalAutoRemaining = 2;
+    if (autoNextNotice) autoNextNotice.style.display = "block";
+    invoiceModalAutoTimer = setInterval(() => {
+      invoiceModalAutoRemaining--;
+      if (invoiceModalAutoRemaining <= 0) {
+        clearInterval(invoiceModalAutoTimer);
+        invoiceModalAutoTimer = null;
+        window.closeInvoiceSuccessModal(false);
+      }
+    }, 1000);
+  }
 };
 
 window.cancelInvoiceAutoAdvance = function(e) {
