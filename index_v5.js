@@ -7541,6 +7541,9 @@ window.switchTab = function(tabName) {
     tabName = "billing";
   }
 
+  if (tabName === "billing" && typeof window.renderRecentBillingSuggestions === "function") {
+    setTimeout(() => { try { window.renderRecentBillingSuggestions(); } catch (_) {} }, 0);
+  }
   // Customer role restriction
   if (currentRole === "customer" && ["billing", "products", "parties", "reports", "settings"].includes(tabName)) {
     if (typeof showFloatingToast === 'function') {
@@ -13511,20 +13514,33 @@ let invoiceModalAutoRemaining = 3;
 window.renderRecentBillingSuggestions = function() {
   const custBar = document.getElementById("recent-customers-bar");
   if (custBar && Array.isArray(invoicesDb)) {
+    const sorted = invoicesDb
+      .filter(inv => inv && !inv.is_deleted && !inv.isDeleted)
+      .slice()
+      .sort((a, b) => {
+        const ta = new Date(a.updated_at || a.updatedAt || a.created_at || a.invoiceDate || a.date || 0).getTime() || 0;
+        const tb = new Date(b.updated_at || b.updatedAt || b.created_at || b.invoiceDate || b.date || 0).getTime() || 0;
+        return tb - ta;
+      });
     const seen = new Set();
     const recentCusts = [];
-    for (let i = 0; i < invoicesDb.length && recentCusts.length < 5; i++) {
-      const inv = invoicesDb[i];
-      if (!inv || inv.is_deleted || inv.isDeleted) continue;
+    for (let i = 0; i < sorted.length && recentCusts.length < 5; i++) {
+      const inv = sorted[i];
       const b = inv.details?.buyer || inv.details?.consignee || {};
       const name = String(b.name || inv.customerName || "").trim();
       if (!name || seen.has(name.toLowerCase())) continue;
       seen.add(name.toLowerCase());
-      recentCusts.push({ name, phone: b.phone || inv.phone || "", address: b.address || "", gstin: b.gstin || "" });
+      const master = (Array.isArray(partiesDb) ? partiesDb : []).find(p => p && p.name && p.name.toLowerCase() === name.toLowerCase()) || {};
+      recentCusts.push({
+        name: master.name || name,
+        phone: master.phone || b.phone || inv.phone || "",
+        address: master.address || b.address || "",
+        gstin: master.gstin || b.gstin || ""
+      });
     }
     custBar.innerHTML = recentCusts.length
       ? `<span style="font-size:11px;font-weight:700;color:#64748b;align-self:center;">Recent:</span>` +
-        recentCusts.map(c => `<button type="button" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;border-radius:999px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;cursor:pointer;" data-cust-name="${escapeHtml(c.name)}" data-cust-phone="${escapeHtml(c.phone)}" onclick="if(elements.billBuyerName){elements.billBuyerName.value=this.dataset.custName;elements.billBuyerName.dispatchEvent(new Event('input',{bubbles:true}));elements.billBuyerName.dispatchEvent(new Event('change',{bubbles:true}));}const ph=document.getElementById('bill-buyer-phone');if(ph&&this.dataset.custPhone)ph.value=this.dataset.custPhone;">${escapeHtml(c.name)}</button>`).join("")
+        recentCusts.map(c => `<button type="button" class="btn btn-sm" style="padding:4px 10px;min-height:32px;font-size:11.5px;border-radius:999px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;cursor:pointer;" data-cust-name="${escapeHtml(c.name)}" data-cust-phone="${escapeHtml(c.phone)}" data-cust-addr="${escapeHtml(c.address)}" data-cust-gst="${escapeHtml(c.gstin)}" onclick="if(elements.billBuyerName){elements.billBuyerName.value=this.dataset.custName;elements.billBuyerName.dispatchEvent(new Event('input',{bubbles:true}));elements.billBuyerName.dispatchEvent(new Event('change',{bubbles:true}));}const ph=document.getElementById('bill-buyer-phone');if(ph&&this.dataset.custPhone)ph.value=this.dataset.custPhone;const ad=document.getElementById('bill-buyer-address');if(ad&&this.dataset.custAddr)ad.value=this.dataset.custAddr;const gs=document.getElementById('bill-buyer-gstin');if(gs&&this.dataset.custGst)gs.value=this.dataset.custGst;">${escapeHtml(c.name)}</button>`).join("")
       : "";
   }
 };
