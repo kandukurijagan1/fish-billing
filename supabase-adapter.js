@@ -832,20 +832,38 @@
       if (!sb || !Array.isArray(invoices) || invoices.length === 0) return { ok: false };
 
       const safeInvoices = sanitizePayload(invoices);
-      const nowIso = new Date().toISOString();
-      const rows = safeInvoices.map(inv => this._invoiceToRow(inv, nowIso));
+      let imported = 0;
+      let skipped = 0;
+      const errors = [];
 
-      const batchErr = await runBatchesInParallel(rows, 100, 3, async (chunk) => {
-        const { error } = await sb.from("invoices").upsert(chunk, { onConflict: "id" });
-        if (error) {
-          console.error("[Supabase] bulkUpsertInvoices chunk error:", error);
-          return error;
+      // Route Excel/JSON invoice imports through create_invoice_atomic() so they comply with
+      // trg_invoices_write_guards (direct INSERT/UPDATE on public.invoices is blocked in Migration 001 v4).
+      for (const inv of safeInvoices) {
+        if (!inv) { skipped += 1; continue; }
+        const invId = String(inv.id || inv.invoiceNo || "").trim();
+        const idemKey = inv.idempotencyKey || (invId ? `import:${invId}` : this._makeStableIdempotencyKey("import"));
+        const res = await this.createInvoiceAtomic(inv, idemKey);
+        if (res && res.ok) {
+          imported += 1;
+          continue;
         }
-        return null;
-      });
-      if (batchErr) return { ok: false, error: batchErr };
-      this.broadcastMutation({ table: "invoices", eventType: "BULK_SYNC", count: rows.length, ...makeWriteMeta() });
-      return { ok: true, count: rows.length };
+        const errCode = res?.error?.code || "";
+        const errMsg = String(res?.error?.message || "");
+        if (errCode === "23505" || /duplicate|already exists/i.test(errMsg)) {
+          skipped += 1;
+          continue;
+        }
+        errors.push({ id: invId || "unknown", error: res?.error || { message: "Import rejected" } });
+      }
+
+      if (imported > 0) {
+        this.broadcastMutation({ table: "invoices", eventType: "BULK_SYNC", count: imported, ...makeWriteMeta() });
+      }
+      if (errors.length > 0 && imported === 0 && skipped === 0) {
+        console.error("[Supabase] bulkUpsertInvoices atomic errors:", errors[0].error);
+        return { ok: false, imported, skipped, errors, error: errors[0].error };
+      }
+      return { ok: true, count: imported, imported, skipped, errors };
     },
 
     rowToInvoice(row) {
