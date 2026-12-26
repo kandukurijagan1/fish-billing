@@ -5133,10 +5133,18 @@ async function uploadInvoicePdfToGoogleDrive(invoiceDetails, pdfBase64) {
   const invoiceNo = String(invoiceDetails.invoiceNo || invoiceDetails.id || "INV").trim();
   const filename = `Invoice_${invoiceNo}.pdf`;
 
+  let supabaseJwt = "";
+  try {
+    if (window.SupabaseDB && typeof window.SupabaseDB.getSession === "function") {
+      const sessRes = await window.SupabaseDB.getSession();
+      supabaseJwt = sessRes?.session?.access_token || "";
+    }
+  } catch (_) {}
+
   const payload = {
     action: "upload_pdf",
-    auth: API_SECRET_TOKEN,
-    token: API_SECRET_TOKEN,
+    auth: supabaseJwt || API_SECRET_TOKEN,
+    token: supabaseJwt || API_SECRET_TOKEN,
     invoiceNo: invoiceNo,
     filename: filename,
     pdfBase64: pdfBase64
