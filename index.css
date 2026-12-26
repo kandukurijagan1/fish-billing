@@ -14834,3 +14834,40 @@ body.demo-mode-active .demo-billing-message-card {
     grid-template-columns: minmax(0, 1fr) !important;
   }
 }
+
+/* Print Preview Modal (#invoice-print-preview-modal) Mobile Alignment Fix (v5.5.35) */
+@media screen and (max-width: 768px) {
+  #invoice-print-preview-modal {
+    padding: 6px !important;
+  }
+
+  #invoice-print-preview-modal .modal-box,
+  #invoice-print-preview-modal .modal-content {
+    width: calc(100vw - 12px) !important;
+    max-width: calc(100vw - 12px) !important;
+    max-height: calc(100dvh - 12px) !important;
+    border-radius: 12px !important;
+    overflow: hidden !important;
+    padding: 0 !important;
+  }
+
+  /* Allow full left-to-right scrolling of A4 preview without clipping left edge */
+  #invoice-print-preview-body,
+  .print-preview-scroll,
+  .print-preview-canvas,
+  #preview-paper-wrapper,
+  #invoice-print-preview-modal .preview-body {
+    overflow-x: auto !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+    justify-content: flex-start !important;
+    align-items: flex-start !important;
+    padding: 10px !important;
+  }
+
+  /* Prevent A4 table header icons/text overlapping on mobile zoom */
+  #invoice-print-preview-modal .tally-invoice-container th,
+  #invoice-print-preview-modal .tally-invoice-container td {
+    white-space: nowrap !important;
+  }
+}
