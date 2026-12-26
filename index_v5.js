@@ -779,7 +779,12 @@ const TurboOutboxQueue = {
   setItems(items) {
     try {
       localStorage.setItem(this.queueKey, JSON.stringify(items));
-    } catch (e) {}
+    } catch (e) {
+      console.error("[TurboOutbox] Device storage quota warning:", e);
+      if (typeof showFloatingToast === "function") {
+        showFloatingToast("⚠️ Browser storage full — keep this tab open until cloud sync completes!", "error", 5000);
+      }
+    }
     this.updateBadge();
   },
 
@@ -793,8 +798,34 @@ const TurboOutboxQueue = {
       attempts: 0
     };
 
-    if (action === "save_products" || action === "save_parties" || action === "save_settings") {
+    if (action === "save_products" || action === "save_parties") {
+      const key = action === "save_products" ? "products" : "parties";
       const existingIdx = items.findIndex(it => it.action === action);
+      if (existingIdx !== -1) {
+        // Merge by record ID so queuing two separate offline updates NEVER loses the earlier one!
+        const prevArr = (items[existingIdx].payload && Array.isArray(items[existingIdx].payload[key])) ? items[existingIdx].payload[key] : [];
+        const nextArr = (payload && Array.isArray(payload[key])) ? payload[key] : [];
+        const map = new Map();
+        prevArr.forEach(r => { if (r && r.id) map.set(String(r.id), r); });
+        nextArr.forEach(r => { if (r && r.id) map.set(String(r.id), r); });
+        entry.payload = { [key]: Array.from(map.values()) };
+        items[existingIdx] = entry;
+      } else {
+        items.push(entry);
+      }
+    } else if (action === "save_settings") {
+      const existingIdx = items.findIndex(it => it.action === action);
+      if (existingIdx !== -1) {
+        const prevSet = (items[existingIdx].payload && items[existingIdx].payload.settings) || {};
+        const nextSet = (payload && payload.settings) || {};
+        entry.payload = { settings: Object.assign({}, prevSet, nextSet) };
+        items[existingIdx] = entry;
+      } else {
+        items.push(entry);
+      }
+    } else if (action === "save_invoice") {
+      const invId = payload && payload.invoice && (payload.invoice.id || payload.invoice.invoiceNo);
+      const existingIdx = invId ? items.findIndex(it => it.action === "save_invoice" && it.payload && it.payload.invoice && (it.payload.invoice.id === invId || it.payload.invoice.invoiceNo === invId)) : -1;
       if (existingIdx !== -1) {
         items[existingIdx] = entry;
       } else {
@@ -837,7 +868,7 @@ const TurboOutboxQueue = {
       window.updateCloudSyncBadge("syncing");
     }
 
-    // Robust high-speed drain: sync directly to Supabase first (<50ms), then Google Apps Script in background
+    // Robust durable drain: NEVER drop unsynced data after 3 attempts! Keep retrying until Supabase confirms ok.
     const remaining = [];
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
@@ -869,36 +900,35 @@ const TurboOutboxQueue = {
               if (res && res.ok) syncedToSupabase = true;
             }
           } else if (item.action === "delete_record") {
+            let delRes = null;
             if (item.payload.type === "product" && item.payload.id) {
-              await window.SupabaseDB.deleteProduct(item.payload.id);
-              syncedToSupabase = true;
+              delRes = await window.SupabaseDB.deleteProduct(item.payload.id);
             } else if (item.payload.type === "party" && item.payload.id) {
-              await window.SupabaseDB.deleteCustomer(item.payload.id);
-              syncedToSupabase = true;
+              delRes = await window.SupabaseDB.deleteCustomer(item.payload.id);
             } else if (item.payload.type === "invoice" && item.payload.id) {
-              await window.SupabaseDB.deleteInvoice(item.payload.id);
-              syncedToSupabase = true;
+              delRes = await window.SupabaseDB.deleteInvoice(item.payload.id);
             }
+            if (delRes && delRes.ok) syncedToSupabase = true;
           }
         }
       } catch (sbErr) {
         console.warn("[TurboOutbox] Supabase fast-drain note:", sbErr);
       }
 
-      // Secondary cloud archive (Google Apps Script): non-blocking if already synced to Supabase
       if (!syncedToSupabase) {
-        try {
-          const res = await pushDirectToGoogleDatabaseRaw(item.action, item.payload);
-          if (!res || (!res.ok && !res.success)) {
-            item.attempts = (item.attempts || 0) + 1;
-            if (item.attempts < 3) remaining.push(item);
-          }
-        } catch (e) {
-          item.attempts = (item.attempts || 0) + 1;
-          if (item.attempts < 3) remaining.push(item);
+        const useGasFallback = !(window.SupabaseDB && window.SupabaseDB.isConfigured());
+        if (useGasFallback) {
+          try {
+            const res = await pushDirectToGoogleDatabaseRaw(item.action, item.payload);
+            if (res && (res.ok || res.success)) continue;
+          } catch (e) {}
         }
+        item.attempts = (item.attempts || 0) + 1;
+        item.lastAttemptAt = Date.now();
+        // NEVER discard unsynced business records — keep them durably queued until cloud confirms!
+        remaining.push(item);
       } else {
-        // Fire-and-forget push to Google Apps Script in background so user doesn't wait
+        // Optional non-blocking GAS archive mirror if configured
         try { pushDirectToGoogleDatabaseRaw(item.action, item.payload).catch(() => {}); } catch(_) {}
       }
     }
@@ -911,14 +941,64 @@ const TurboOutboxQueue = {
         window.triggerDatabaseSync(true);
       }
       if (typeof showFloatingToast === "function") {
-        showFloatingToast("🚀 All offline bills and updates synced with Google Cloud DB!", "success", 3500);
+        showFloatingToast("🚀 All offline bills and updates synced with Supabase Cloud DB!", "success", 3500);
       }
     } else {
-      this.scheduleFlush(5000);
+      const maxAttempts = Math.max(...remaining.map(r => r.attempts || 1));
+      const backoffMs = Math.min(60000, 5000 * Math.pow(2, Math.min(maxAttempts - 1, 4)));
+      this.scheduleFlush(backoffMs);
     }
   }
 };
 window.TurboOutboxQueue = TurboOutboxQueue;
+
+// Durable write helper: checks Supabase result and auto-queues into TurboOutboxQueue on any failure!
+window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, label = "data") {
+  return Promise.resolve(promise).then((res) => {
+    if (res && (res.ok || res.blocked)) {
+      if (res.ok && typeof window.updateCloudSyncBadge === "function") {
+        const pending = window.TurboOutboxQueue ? window.TurboOutboxQueue.getItems().length : 0;
+        if (pending === 0) window.updateCloudSyncBadge("live");
+      }
+      return res;
+    }
+    console.warn(`[Durable Sync] Supabase ${label} save returned error; queuing for guaranteed retry:`, res && res.error);
+    if (window.TurboOutboxQueue && fallbackAction) {
+      window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
+    }
+    if (typeof window.updateCloudSyncBadge === "function") {
+      window.updateCloudSyncBadge(navigator.onLine ? "offline_queued" : "offline");
+    }
+    return res;
+  }).catch((err) => {
+    console.warn(`[Durable Sync] Supabase ${label} save failed; queuing for guaranteed retry:`, err);
+    if (window.TurboOutboxQueue && fallbackAction) {
+      window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
+    }
+    if (typeof window.updateCloudSyncBadge === "function") {
+      window.updateCloudSyncBadge(navigator.onLine ? "offline_queued" : "offline");
+    }
+    return { ok: false, queued: true, error: err };
+  });
+};
+
+// Periodic retry safety net even if navigator.onLine never toggles
+setInterval(() => {
+  if (navigator.onLine && window.TurboOutboxQueue && window.TurboOutboxQueue.getItems().length > 0 && !window.TurboOutboxQueue.isFlushing) {
+    window.TurboOutboxQueue.flush();
+  }
+}, 20000);
+
+// Warn before closing tab if any write is still unsynced!
+window.addEventListener("beforeunload", (e) => {
+  const outboxPending = window.TurboOutboxQueue ? window.TurboOutboxQueue.getItems().length : 0;
+  const inflightPending = (window.SupabaseDB && typeof window.SupabaseDB.getPendingWriteCount === "function") ? window.SupabaseDB.getPendingWriteCount() : 0;
+  if (outboxPending > 0 || inflightPending > 0) {
+    e.preventDefault();
+    e.returnValue = "You have unsynced changes waiting to be saved to Supabase Cloud. Please wait a second before closing.";
+    return e.returnValue;
+  }
+});
 
 // Online / Offline Connectivity Listeners
 window.addEventListener("online", () => {
@@ -3469,9 +3549,9 @@ function syncDatabaseToServer(type, data) {
     if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
     broadcastInterTabEvent('invoice_saved', { invoice: data, products: productsDb, parties: partiesDb });
     if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
-    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms)
+    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms) with guaranteed outbox fallback
     if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-      window.SupabaseDB.upsertInvoice(data).catch(err => console.warn("[Supabase] Upsert invoice error:", err));
+      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(data), "save_invoice", { invoice: data }, "invoice");
     } else {
       pushDirectToGoogleDatabase(action, payload);
     }
@@ -3491,9 +3571,9 @@ function syncDatabaseToServer(type, data) {
     if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
     broadcastInterTabEvent('products_saved', { products: data });
     if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
-    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms)
+    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms) with guaranteed outbox fallback
     if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-      window.SupabaseDB.saveAllProducts(productsDb).catch(err => console.warn("[Supabase] Save products error:", err));
+      window.persistWithOutbox(window.SupabaseDB.saveAllProducts(productsDb), "save_products", { products: productsDb }, "products");
     } else {
       if (directPushProductTimer) clearTimeout(directPushProductTimer);
       directPushProductTimer = setTimeout(() => {
@@ -3516,9 +3596,9 @@ function syncDatabaseToServer(type, data) {
     if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
     broadcastInterTabEvent('parties_saved', { parties: data });
     if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
-    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms)
+    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms) with guaranteed outbox fallback
     if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-      window.SupabaseDB.saveAllCustomers(partiesDb).catch(err => console.warn("[Supabase] Save customers error:", err));
+      window.persistWithOutbox(window.SupabaseDB.saveAllCustomers(partiesDb), "save_parties", { parties: partiesDb }, "customers");
     } else {
       if (directPushPartiesTimer) clearTimeout(directPushPartiesTimer);
       directPushPartiesTimer = setTimeout(() => {
@@ -3531,9 +3611,9 @@ function syncDatabaseToServer(type, data) {
     try {
       localStorage.setItem("settings", JSON.stringify(globalSettings));
     } catch(e) {}
-    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms)
+    // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms) with guaranteed outbox fallback
     if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-      window.SupabaseDB.saveSettings(globalSettings).catch(err => console.warn("[Supabase] Save settings error:", err));
+      window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "settings");
     } else {
       pushDirectToGoogleDatabase(action, payload);
     }
@@ -3579,7 +3659,7 @@ function deletePartyFromServer(id) {
   broadcastInterTabEvent('record_deleted', { recordType: 'party', id });
   if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.SupabaseDB.deleteCustomer(id).catch(e => console.warn("[Supabase] Delete customer error:", e));
+    window.persistWithOutbox(window.SupabaseDB.deleteCustomer(id), "delete_record", { type: "party", id }, "delete customer");
   } else {
     pushDirectToGoogleDatabase("delete_record", { type: "party", id });
   }
@@ -3600,8 +3680,10 @@ function deleteInvoiceFromServer(id, invoiceNo) {
   broadcastInterTabEvent('record_deleted', { recordType: 'invoice', id, invoiceNo, products: productsDb });
   if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.SupabaseDB.deleteInvoice(id).catch(e => console.warn("[Supabase] Delete invoice error:", e));
-    if (invoiceNo && invoiceNo !== id) window.SupabaseDB.deleteInvoice(invoiceNo).catch(e => {});
+    window.persistWithOutbox(window.SupabaseDB.deleteInvoice(id), "delete_record", { type: "invoice", id, invoiceNo }, "delete invoice");
+    if (invoiceNo && invoiceNo !== id) {
+      window.SupabaseDB.deleteInvoice(invoiceNo).catch(() => {});
+    }
   } else {
     pushDirectToGoogleDatabase("delete_record", { type: "invoice", id, invoiceNo });
   }
@@ -16291,9 +16373,8 @@ window.submitCustomPartialPayment = function() {
     try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    try { window.SupabaseDB.upsertInvoice(inv).catch(err => console.warn("[Supabase] Post-payment sync error:", err)); } catch (e) {}
-  }
-  if (typeof syncDatabaseToServer === 'function') {
+    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+  } else if (typeof syncDatabaseToServer === 'function') {
     try { syncDatabaseToServer("invoices", inv); } catch (e) {}
   }
 
@@ -16446,9 +16527,8 @@ window.markBalanceQrPaidAndSendWhatsApp = function() {
     try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    try { window.SupabaseDB.upsertInvoice(inv).catch(err => console.warn("[Supabase] Post-payment sync error:", err)); } catch (e) {}
-  }
-  if (typeof syncDatabaseToServer === 'function') {
+    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+  } else if (typeof syncDatabaseToServer === 'function') {
     try { syncDatabaseToServer("invoices", inv); } catch (e) {}
   }
   if (typeof renderInvoicesTable === "function") renderInvoicesTable();
@@ -16857,7 +16937,7 @@ window.importProductsFromCSV = function(event) {
         window.TurboIndexedDB.saveAllProducts(productsDb);
       }
       if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-        window.SupabaseDB.bulkUpsertProducts(productsDb).catch(err => console.warn("[Supabase] Bulk import note:", err));
+        window.persistWithOutbox(window.SupabaseDB.bulkUpsertProducts(productsDb), "save_products", { products: productsDb }, "bulk product import");
       }
 
       if (typeof renderProductsList === 'function') renderProductsList(productsDb);
@@ -17989,15 +18069,10 @@ window.quickUpdateInvoicePaymentStatus = async function(invoiceId, newStatus) {
     try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
   }
 
-  // Persist to Supabase Cloud
+  // Persist to Supabase Cloud with guaranteed outbox fallback
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    try {
-      window.SupabaseDB.upsertInvoice(inv).catch(err => console.warn("[Supabase] Quick status sync:", err));
-    } catch (e) {}
-  }
-
-  // Background Google Sheets sync if configured
-  if (typeof syncDatabaseToServer === 'function') {
+    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice status");
+  } else if (typeof syncDatabaseToServer === 'function') {
     try { syncDatabaseToServer("invoices", inv); } catch (e) {}
   }
 
@@ -19479,9 +19554,9 @@ window.savePartyModal = function(e, andAddAnother = false) {
   if (window.TurboIndexedDB) window.TurboIndexedDB.saveAllParties(partiesDb);
   if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
 
-  // Direct Push to Supabase Cloud Database (< 50ms)
+  // Direct Push to Supabase Cloud Database (< 50ms) with guaranteed outbox fallback
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.SupabaseDB.upsertCustomer(party).catch(err => console.warn("[Supabase] Upsert customer note:", err));
+    window.persistWithOutbox(window.SupabaseDB.upsertCustomer(party), "save_parties", { parties: [party] }, "customer");
   }
 
   renderPartiesLists(partiesDb);
@@ -20166,8 +20241,20 @@ function loadSettingsFields() {
   elements.setBTerms.value = (globalSettings.terms || []).join("\n");
 
   const backupTargetEmailInput = document.getElementById('backup-target-email');
-  if (backupTargetEmailInput && !backupTargetEmailInput.value) {
-    backupTargetEmailInput.value = globalSettings.company?.email || "kandukurijagan99@gmail.com";
+  if (backupTargetEmailInput) {
+    backupTargetEmailInput.value = globalSettings.backupSchedule?.targetEmail || globalSettings.company?.email || "kandukurijagan99@gmail.com";
+  }
+  const backupClientEmailInput = document.getElementById('backup-client-email');
+  if (backupClientEmailInput) {
+    backupClientEmailInput.value = globalSettings.backupSchedule?.clientEmail || "";
+  }
+  const backupFreqEl = document.getElementById('backup-schedule-frequency');
+  if (backupFreqEl && globalSettings.backupSchedule?.frequency) {
+    backupFreqEl.value = globalSettings.backupSchedule.frequency;
+  }
+  const backupAutoEl = document.getElementById('backup-auto-enabled');
+  if (backupAutoEl && typeof globalSettings.backupSchedule?.enabled === 'boolean') {
+    backupAutoEl.checked = globalSettings.backupSchedule.enabled;
   }
 
   const gAdsIdInput = document.getElementById('set-google-ads-id');
@@ -25353,13 +25440,16 @@ window.shareStoreBackupFiles = async function(options = {}) {
     }
   }
 
-  // 2. Dispatch Genuine Database Backup with Excel (.xlsx) + JSON (.json) Attachments to Google Apps Script
-  const recipient = (document.getElementById('backup-target-email')?.value || "kandukurijagan99@gmail.com").trim();
+  // 2. Dispatch Genuine Database Backup with Excel (.xlsx) + JSON (.json) Attachments to BOTH Admin & Client
+  const allRecipients = typeof window.getConfiguredBackupRecipients === 'function'
+    ? window.getConfiguredBackupRecipients()
+    : { adminEmail: (document.getElementById('backup-target-email')?.value || "kandukurijagan99@gmail.com").trim(), clientEmail: (document.getElementById('backup-client-email')?.value || "").trim(), recipients: [(document.getElementById('backup-target-email')?.value || "kandukurijagan99@gmail.com").trim()] };
   const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
   const isNetlify = typeof window !== 'undefined' && window.location && window.location.hostname.includes('netlify.app');
   const targetEndpoints = isNetlify ? ["/api/gas-backup", scriptUrl] : [scriptUrl];
 
   (async () => {
+    const supabaseToken = typeof window.getSupabaseBackupAccessToken === 'function' ? await window.getSupabaseBackupAccessToken() : "";
     for (const ep of targetEndpoints) {
       try {
         const isProxy = ep.startsWith('/');
@@ -25368,9 +25458,13 @@ window.shareStoreBackupFiles = async function(options = {}) {
           headers: { 'Content-Type': 'text/plain;charset=utf-8' },
           body: JSON.stringify({
             action: 'email_backup',
-            email: recipient,
+            email: allRecipients.recipients.join(', '),
+            adminEmail: allRecipients.adminEmail,
+            clientEmail: allRecipients.clientEmail,
+            recipients: allRecipients.recipients,
             backup: backupObj,
             excelBase64: excelBase64,
+            supabaseToken,
             token: typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : ""
           })
         };
@@ -25414,17 +25508,62 @@ window.shareStoreBackupFiles = async function(options = {}) {
   }
 };
 
+window.getSupabaseBackupAccessToken = async function() {
+  try {
+    if (window.SupabaseDB && typeof window.SupabaseDB.getSession === 'function') {
+      const res = await window.SupabaseDB.getSession();
+      if (res && res.session && res.session.access_token) {
+        return String(res.session.access_token);
+      }
+    }
+  } catch (_) {}
+  return "";
+};
+
+window.parseBackupRecipientList = function(...inputs) {
+  const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  const seen = new Set();
+  const out = [];
+  inputs.forEach(src => {
+    if (!src) return;
+    const parts = Array.isArray(src) ? src : String(src).split(/[\s,;]+/);
+    parts.forEach(p => {
+      const em = String(p || "").trim().toLowerCase();
+      if (em && emailPattern.test(em) && !seen.has(em)) {
+        seen.add(em);
+        out.push(em);
+      }
+    });
+  });
+  return out;
+};
+
+window.getConfiguredBackupRecipients = function(options = {}) {
+  const adminInput = document.getElementById('backup-target-email');
+  const clientInput = document.getElementById('backup-client-email');
+  const rawAdmin = options.adminEmail !== undefined ? options.adminEmail : (options.email || (adminInput ? adminInput.value : "") || globalSettings?.backupSchedule?.targetEmail || globalSettings?.company?.email || "kandukurijagan99@gmail.com");
+  const rawClient = options.clientEmail !== undefined ? options.clientEmail : ((clientInput ? clientInput.value : "") || globalSettings?.backupSchedule?.clientEmail || "");
+  const adminEmails = window.parseBackupRecipientList(rawAdmin);
+  const clientEmails = window.parseBackupRecipientList(rawClient);
+  const recipients = window.parseBackupRecipientList(options.recipients, adminEmails, clientEmails);
+  return {
+    adminEmail: adminEmails.join(", "),
+    clientEmail: clientEmails.join(", "),
+    recipients
+  };
+};
+
 window.sendDataBackupToEmail = async function(options = {}) {
   if (typeof loadAllDatabases === 'function') loadAllDatabases();
 
-  const emailInput = document.getElementById('backup-target-email');
-  const recipient = (options.email || (emailInput ? emailInput.value : "") || "kandukurijagan99@gmail.com").trim().toLowerCase();
+  const cfg = window.getConfiguredBackupRecipients(options);
+  const recipient = cfg.recipients.join(", ");
 
-  if (!recipient || !recipient.includes('@')) {
+  if (cfg.recipients.length === 0) {
     if (typeof showFloatingToast === 'function') {
-      showFloatingToast("⚠️ Please enter a valid recipient Gmail address.", "warning", 4000);
+      showFloatingToast("⚠️ Please enter at least one valid Admin or Client Gmail address.", "warning", 4000);
     }
-    return;
+    return { ok: false, error: "missing_recipient" };
   }
 
   const exportProducts = (productsDb && productsDb.length > 0) ? productsDb : (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' ? INITIAL_BOOTSTRAP_SNAPSHOT.products : []);
@@ -25475,13 +25614,20 @@ window.sendDataBackupToEmail = async function(options = {}) {
     : [scriptUrl];
 
   let delivered = false;
+  let deliveredList = cfg.recipients.slice();
+  let failedList = [];
   let lastError = "";
+  const supabaseToken = await window.getSupabaseBackupAccessToken();
   const reqPayload = JSON.stringify({
     action: "email_backup",
     email: recipient,
+    adminEmail: cfg.adminEmail,
+    clientEmail: cfg.clientEmail,
+    recipients: cfg.recipients,
     scheduleType: options.scheduleType || "MANUAL",
     backup: backupObj,
     excelBase64: excelBase64,
+    supabaseToken,
     token: typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : ""
   });
 
@@ -25495,6 +25641,8 @@ window.sendDataBackupToEmail = async function(options = {}) {
       const data = await response.json().catch(() => ({}));
       if (response.ok && data && (data.ok === true || data.success === true)) {
         delivered = true;
+        if (Array.isArray(data.delivered) && data.delivered.length > 0) deliveredList = data.delivered;
+        if (Array.isArray(data.failed)) failedList = data.failed;
         break;
       }
       lastError = (data && data.error) ? String(data.error) : `HTTP ${response.status}`;
@@ -25506,7 +25654,8 @@ window.sendDataBackupToEmail = async function(options = {}) {
 
   if (delivered) {
     if (!options.isSilent && typeof showFloatingToast === 'function') {
-      showFloatingToast(`🎉 Real Database Backup (.xlsx + .json) successfully delivered to ${recipient}! (${exportInvoices.length} Invoices, ${exportProducts.length} Products, ${exportParties.length} Customers)`, "success", 8000);
+      const failNote = failedList.length > 0 ? ` (Failed: ${failedList.map(f => f.email).join(", ")})` : "";
+      showFloatingToast(`🎉 Real Database Backup (.xlsx + .json) delivered to ${deliveredList.join(", ")}!${failNote} (${exportInvoices.length} Invoices, ${exportProducts.length} Products, ${exportParties.length} Customers)`, failedList.length > 0 ? "warning" : "success", 8000);
     }
   } else {
     if (!options.isSilent && typeof showFloatingToast === 'function') {
@@ -25525,7 +25674,7 @@ window.sendDataBackupToEmail = async function(options = {}) {
       }
     }, 400);
   }
-  return { ok: delivered, error: delivered ? null : lastError };
+  return { ok: delivered, delivered: deliveredList, failed: failedList, error: delivered ? null : lastError };
 };
 
 // ============================================================================
@@ -25534,13 +25683,14 @@ window.sendDataBackupToEmail = async function(options = {}) {
 window.saveBackupScheduleSettings = async function() {
   const freqSelect = document.getElementById("backup-schedule-frequency");
   const autoToggle = document.getElementById("backup-auto-enabled");
-  const emailInput = document.getElementById("backup-target-email");
   const statusBadge = document.getElementById("backup-schedule-status-badge");
   const saveBtn = document.getElementById("btn-save-backup-schedule");
 
   const freq = freqSelect ? freqSelect.value : "weekly";
   const enabled = autoToggle ? autoToggle.checked : true;
-  const targetEmail = (emailInput ? emailInput.value : "").trim().toLowerCase() || (globalSettings.company?.email || "kandukurijagan99@gmail.com");
+  const cfg = window.getConfiguredBackupRecipients();
+  const targetEmail = cfg.adminEmail || (globalSettings.company?.email || "kandukurijagan99@gmail.com");
+  const clientEmail = cfg.clientEmail || "";
 
   globalSettings.backupSchedule = {
     enabled,
@@ -25550,12 +25700,14 @@ window.saveBackupScheduleSettings = async function() {
     minute: 0,
     timezone: "Asia/Kolkata",
     targetEmail,
+    clientEmail,
+    recipients: cfg.recipients,
     lastSaved: new Date().toISOString()
   };
 
   try { localStorage.setItem("settings", JSON.stringify(globalSettings)); } catch(_) {}
   if (window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
-    window.SupabaseDB.saveSettings(globalSettings).catch(() => {});
+    window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "backup schedule");
   }
 
   let origBtn = saveBtn ? saveBtn.innerHTML : "";
@@ -25567,19 +25719,32 @@ window.saveBackupScheduleSettings = async function() {
   try {
     let cloudOk = false;
     const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
-    if (scriptUrl) {
-      const res = await fetch(scriptUrl, {
-        method: "POST",
-        headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({
-          action: "setup_backup_schedule",
-          frequency: enabled ? freq : "manual",
-          email: targetEmail,
-          token: typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : ""
-        })
-      });
-      const resData = await res.json().catch(() => ({}));
-      cloudOk = Boolean(res.ok && resData && resData.ok);
+    const isNetlify = typeof window !== 'undefined' && window.location && window.location.hostname.includes('netlify.app');
+    const targetEndpoints = isNetlify ? ["/api/gas-backup", scriptUrl] : [scriptUrl];
+    const supabaseToken = await window.getSupabaseBackupAccessToken();
+    const bodyStr = JSON.stringify({
+      action: "setup_backup_schedule",
+      frequency: enabled ? freq : "manual",
+      email: cfg.recipients.join(", "),
+      adminEmail: targetEmail,
+      clientEmail,
+      recipients: cfg.recipients,
+      supabaseToken,
+      token: typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : ""
+    });
+    for (const ep of targetEndpoints) {
+      try {
+        const res = await fetch(ep, {
+          method: "POST",
+          headers: { "Content-Type": "text/plain;charset=utf-8" },
+          body: bodyStr
+        });
+        const resData = await res.json().catch(() => ({}));
+        if (res.ok && resData && resData.ok) {
+          cloudOk = true;
+          break;
+        }
+      } catch (_) {}
     }
     if (statusBadge) {
       statusBadge.textContent = enabled
@@ -25588,14 +25753,14 @@ window.saveBackupScheduleSettings = async function() {
     }
     showFloatingToast(
       cloudOk
-        ? "✅ Backup schedule synced: Every Saturday at 6:00 PM IST!"
-        : "⚠️ Saved schedule locally; sync with Apps Script failed (check API_SECRET_TOKEN / deployment).",
+        ? `✅ Backup schedule synced for ${cfg.recipients.join(", ")} (Every Saturday 6:00 PM IST)!`
+        : "⚠️ Saved schedule locally & Supabase; sync with Apps Script failed (redeploy updated Code.gs).",
       cloudOk ? "success" : "warning",
       6000
     );
 
     if (enabled && cloudOk && typeof window.sendDataBackupToEmail === 'function') {
-      window.sendDataBackupToEmail({ email: targetEmail, downloadFiles: false }).catch(() => {});
+      window.sendDataBackupToEmail({ adminEmail: targetEmail, clientEmail, recipients: cfg.recipients, downloadFiles: false }).catch(() => {});
     }
   } catch (err) {
     showFloatingToast("⚠️ Backup schedule saved locally only (cloud unreachable).", "warning", 5000);
@@ -30057,9 +30222,8 @@ window.submitInvoicePaymentSettlement = function() {
     try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    try { window.SupabaseDB.upsertInvoice(inv).catch(err => console.warn("[Supabase] Post-payment sync error:", err)); } catch (e) {}
-  }
-  if (typeof syncDatabaseToServer === 'function') {
+    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+  } else if (typeof syncDatabaseToServer === 'function') {
     try { syncDatabaseToServer("invoices", inv); } catch (e) {}
   }
   if (typeof renderInvoicesTable === "function") renderInvoicesTable();
@@ -31371,7 +31535,7 @@ window.linkBarcodeToSelectedProduct = function() {
     window.TurboDataStore.rebuildIndexes();
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.upsertProduct === 'function') {
-    window.SupabaseDB.upsertProduct(prod).catch(() => {});
+    window.persistWithOutbox(window.SupabaseDB.upsertProduct(prod), "save_products", { products: [prod] }, "barcode link");
   }
 
   if (card) card.style.display = "none";
@@ -31435,7 +31599,7 @@ window.quickCreateProductWithBarcode = function() {
     window.TurboDataStore.rebuildIndexes();
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.upsertProduct === 'function') {
-    window.SupabaseDB.upsertProduct(newProd).catch(() => {});
+    window.persistWithOutbox(window.SupabaseDB.upsertProduct(newProd), "save_products", { products: [newProd] }, "barcode product");
   }
   if (typeof renderProductsTable === 'function') renderProductsTable();
 

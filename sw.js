@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.33.0-auto-allowlist-all-users';
+const CACHE_NAME = 'aaryan-aqua-v5.35.0-jwt-dual-backup';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

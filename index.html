@@ -4879,8 +4879,8 @@
                       Instantly package and dispatch your complete store database (all invoices, product stock, customer balances, ledger). Works directly across WhatsApp, Gmail, system share, and local snapshot vault.
                     </p>
 
-                    <!-- Destination Phone / Email Inputs -->
-                    <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 8px;">
+                    <!-- Destination Phone / Admin & Client Email Inputs -->
+                    <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px;">
                       <div>
                         <label style="font-size: 10.5px; font-weight: 700; color: #166534; display: block; margin-bottom: 3px;">
                           <i class="fa-brands fa-whatsapp" style="color: #22c55e;"></i> WhatsApp Number:
@@ -4889,9 +4889,15 @@
                       </div>
                       <div>
                         <label style="font-size: 10.5px; font-weight: 700; color: #166534; display: block; margin-bottom: 3px;">
-                          <i class="fa-solid fa-envelope" style="color: #ea4335;"></i> Gmail / Recipient Email:
+                          <i class="fa-solid fa-envelope" style="color: #ea4335;"></i> Admin Backup Email:
                         </label>
-                        <input type="email" id="backup-target-email" placeholder="Recipient email..." value="kandukurijagan99@gmail.com" style="width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 12px; border: 1.5px solid #86efac; border-radius: 6px; background: #ffffff; font-weight: 600;">
+                        <input type="text" id="backup-target-email" placeholder="Admin email..." value="kandukurijagan99@gmail.com" style="width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 12px; border: 1.5px solid #86efac; border-radius: 6px; background: #ffffff; font-weight: 600;">
+                      </div>
+                      <div>
+                        <label style="font-size: 10.5px; font-weight: 700; color: #166534; display: block; margin-bottom: 3px;">
+                          <i class="fa-solid fa-user-shield" style="color: #0284c7;"></i> Client Backup Email(s):
+                        </label>
+                        <input type="text" id="backup-client-email" placeholder="client@gmail.com (comma-separated)" value="" style="width: 100%; box-sizing: border-box; padding: 7px 10px; font-size: 12px; border: 1.5px solid #93c5fd; border-radius: 6px; background: #ffffff; font-weight: 600;">
                       </div>
                     </div>
 
@@ -4938,7 +4944,7 @@
                       <span class="badge" style="background: #dbeafe; color: #1d4ed8; font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 4px;">Cloud Auto-Cron</span>
                     </div>
                     <p style="margin: 0; font-size: 11.5px; color: #1e40af; line-height: 1.45;">
-                      Automatically sends complete store snapshots (Excel + JSON) to your inbox on schedule without having to click manually.
+                      Automatically sends complete store snapshots (Excel + JSON) to <strong>both Admin &amp; Client inboxes</strong> on schedule without having to click manually.
                     </p>
                     <div style="display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center;">
                       <select id="backup-schedule-frequency" style="padding: 8px 11px; font-size: 12px; border: 1.5px solid #93c5fd; border-radius: 7px; background: #ffffff; color: #1e3a8a; font-weight: 600;">
@@ -11450,13 +11456,13 @@
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
-<script src="supabase-adapter.js?v=5.5.4_20261226_auto_allowlist"></script>
+<script src="supabase-adapter.js?v=5.5.6_20261226_jwt_backup_auth"></script>
 
 <script src="initial_db.js?v=5.5.1_20261117_hide_session_pill"></script>
 
 <script src="customer-timeline.js?v=5.5.1_20261117_hide_session_pill"></script>
 
-<script src="index_v5.js?v=5.5.4_20261226_auto_allowlist"></script>
+<script src="index_v5.js?v=5.5.6_20261226_jwt_backup_auth"></script>
 
 
   <!-- FLOATING QUICK MESSAGE BOX IN DEMO ACCOUNT -->

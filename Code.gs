@@ -132,11 +132,81 @@ function extractRequestToken(e, data) {
   return String(token || "").trim();
 }
 
+function verifySupabaseStaffJwt(jwtToken) {
+  var token = String(jwtToken || "").trim();
+  if (!token || token.split(".").length !== 3) {
+    return { ok: false, error: "Unauthorized: Invalid Supabase session token." };
+  }
+  var props = PropertiesService.getScriptProperties();
+  var sbUrl = String(props.getProperty("SUPABASE_URL") || "").trim().replace(/\/+$/, "");
+  var sbPub = String(props.getProperty("SUPABASE_PUBLISHABLE_KEY") || "").trim();
+  if (!sbUrl || !sbPub) {
+    return { ok: false, error: "Server configuration error: SUPABASE_URL / SUPABASE_PUBLISHABLE_KEY missing in Script Properties." };
+  }
+  try {
+    var userRes = UrlFetchApp.fetch(sbUrl + "/auth/v1/user", {
+      method: "get",
+      headers: {
+        "apikey": sbPub,
+        "Authorization": "Bearer " + token,
+        "Accept": "application/json"
+      },
+      muteHttpExceptions: true
+    });
+    if (userRes.getResponseCode() !== 200) {
+      return { ok: false, error: "Unauthorized: Supabase session expired or invalid. Please sign out and sign in again." };
+    }
+    var user = JSON.parse(userRes.getContentText() || "{}");
+    var email = String(user.email || "").trim().toLowerCase();
+    if (!email || user.is_anonymous === true) {
+      return { ok: false, error: "Unauthorized: Verified non-anonymous staff account required." };
+    }
+
+    var allowRes = UrlFetchApp.fetch(
+      sbUrl + "/rest/v1/authorized_users?select=email,role,is_active&email=eq." + encodeURIComponent(email),
+      {
+        method: "get",
+        headers: {
+          "apikey": sbPub,
+          "Authorization": "Bearer " + token,
+          "Accept": "application/json"
+        },
+        muteHttpExceptions: true
+      }
+    );
+    if (allowRes.getResponseCode() !== 200) {
+      return { ok: false, error: "Unauthorized: Could not verify account permissions in Supabase." };
+    }
+    var rows = JSON.parse(allowRes.getContentText() || "[]");
+    var row = Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+    var allowedRoles = ["super_admin", "admin", "cashier", "operator"];
+    if (!row || row.is_active !== true || allowedRoles.indexOf(String(row.role || "")) === -1) {
+      return { ok: false, error: "Unauthorized: Account '" + email + "' does not have active staff/admin backup access." };
+    }
+    return { ok: true, user: email, role: row.role, method: "supabase_jwt" };
+  } catch (err) {
+    Logger.log("verifySupabaseStaffJwt error: " + err.message);
+    return { ok: false, error: "Unauthorized: Supabase JWT verification error (" + err.message + ")." };
+  }
+}
+
 function authenticateRequest(e, data) {
+  // 1. Preferred zero-shared-secret path: verify the caller's live Supabase Auth JWT
+  var sbJwt = "";
+  if (data && typeof data === "object") {
+    sbJwt = data.supabaseToken || data.jwt || "";
+  }
+  if (!sbJwt && e && e.parameter) {
+    sbJwt = e.parameter.supabaseToken || e.parameter.jwt || "";
+  }
+  if (sbJwt) {
+    return verifySupabaseStaffJwt(sbJwt);
+  }
+
+  // 2. Legacy server/CLI path: constant-time API_SECRET_KEY verification
   var expectedKey = getApiSecretKey();
   var providedToken = extractRequestToken(e, data);
 
-  // If no secret key is configured in Script Properties, fail closed (never allow open access)
   if (!expectedKey) {
     return { 
       ok: false, 
@@ -147,7 +217,7 @@ function authenticateRequest(e, data) {
   if (!providedToken) {
     return { 
       ok: false, 
-      error: "Unauthorized: Authentication required. Please provide a valid API token in 'auth', 'token', or '?token='." 
+      error: "Unauthorized: Authentication required. Please sign in with Google or provide a valid API token." 
     };
   }
 
@@ -2079,12 +2149,36 @@ function handleClientInquirySubmission(data) {
 // ============================================================================
 // Automated Store Backup Email Dispatcher & Excel (.xlsx) Engine
 // ============================================================================
+function parseBackupRecipients(rawSources) {
+  var emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+  var seen = {};
+  var result = [];
+  var list = Array.isArray(rawSources) ? rawSources : [rawSources];
+  for (var i = 0; i < list.length; i++) {
+    var item = list[i];
+    if (!item) continue;
+    var parts = Array.isArray(item) ? item : String(item).split(/[\s,;]+/);
+    for (var j = 0; j < parts.length; j++) {
+      var em = String(parts[j] || "").trim().toLowerCase();
+      if (em && emailPattern.test(em) && !seen[em]) {
+        seen[em] = true;
+        result.push(em);
+      }
+    }
+  }
+  return result;
+}
+
 function handleEmailBackupRequest(data) {
   try {
-    var rawEmail = String(data.email || "").trim().toLowerCase();
-    var emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (!rawEmail || !emailPattern.test(rawEmail)) {
-      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "A valid email address is required." })).setMimeType(ContentService.MimeType.JSON);
+    var recipientList = parseBackupRecipients([
+      data.recipients,
+      data.email,
+      data.adminEmail,
+      data.clientEmail
+    ]);
+    if (recipientList.length === 0) {
+      return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "At least one valid email address (Admin or Client) is required." })).setMimeType(ContentService.MimeType.JSON);
     }
 
     var backupObj = data.backup || {};
@@ -2204,26 +2298,41 @@ function handleEmailBackupRequest(data) {
       compName
     ].join("\n");
 
-    MailApp.sendEmail({
-      to: rawEmail,
-      subject: emailSubject,
-      body: plainTextBody,
-      htmlBody: htmlBody,
-      name: compName + " Vault",
-      attachments: attachments
-    });
+    var delivered = [];
+    var failed = [];
+    for (var rIdx = 0; rIdx < recipientList.length; rIdx++) {
+      var targetTo = recipientList[rIdx];
+      try {
+        MailApp.sendEmail({
+          to: targetTo,
+          subject: emailSubject,
+          body: plainTextBody,
+          htmlBody: htmlBody,
+          name: compName + " Vault",
+          attachments: attachments
+        });
+        delivered.push(targetTo);
+      } catch (sendErr) {
+        Logger.log("Backup email send failed for " + targetTo + ": " + sendErr.message);
+        failed.push({ email: targetTo, error: sendErr.message });
+      }
+    }
 
     return ContentService.createTextOutput(JSON.stringify({
-      ok: true,
-      success: true,
-      email: rawEmail,
+      ok: delivered.length > 0,
+      success: delivered.length > 0,
+      email: delivered.join(", "),
+      delivered: delivered,
+      failed: failed,
       scheduleType: scheduleType,
       hasExcel: hasExcel,
       invoicesCount: invoices.length,
       productsCount: products.length,
       partiesCount: parties.length,
       timestamp: todayStr,
-      message: "Backup files (.xlsx + .json) successfully delivered to " + rawEmail
+      message: delivered.length > 0
+        ? "Backup files (.xlsx + .json) successfully delivered to " + delivered.join(", ") + (failed.length > 0 ? " (failed: " + failed.map(function(f) { return f.email; }).join(", ") + ")" : "")
+        : "Failed delivering backup email to all recipients."
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     Logger.log("handleEmailBackupRequest error: " + err.message);
@@ -2240,18 +2349,28 @@ function handleEmailBackupRequest(data) {
 function handleSetupBackupSchedule(data) {
   try {
     var freq = String(data.frequency || "weekly").toLowerCase().trim();
-    var targetEmail = String(data.email || "").trim().toLowerCase();
-    var emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-    if (targetEmail && emailPattern.test(targetEmail)) {
-      PropertiesService.getScriptProperties().setProperty("BACKUP_TARGET_EMAIL", targetEmail);
+    var props = PropertiesService.getScriptProperties();
+    var adminList = parseBackupRecipients([data.adminEmail, data.email]);
+    var clientList = parseBackupRecipients([data.clientEmail]);
+    var allList = parseBackupRecipients([data.recipients, adminList, clientList]);
+    if (adminList.length > 0) {
+      props.setProperty("BACKUP_TARGET_EMAIL", adminList.join(","));
+    }
+    if (data.clientEmail !== undefined) {
+      if (clientList.length > 0) props.setProperty("BACKUP_CLIENT_EMAIL", clientList.join(","));
+      else props.deleteProperty("BACKUP_CLIENT_EMAIL");
+    }
+    if (allList.length > 0) {
+      props.setProperty("BACKUP_RECIPIENTS", allList.join(","));
     }
     setupAutomaticBackupTriggers(freq);
     return ContentService.createTextOutput(JSON.stringify({
       ok: true,
       frequency: freq,
       timezone: "Asia/Kolkata",
+      recipients: allList,
       schedule: freq === "manual" ? "Manual only" : "Every Saturday at 6:00 PM IST",
-      message: "Automated backup schedule configured successfully (" + freq + " - Saturday 6:00 PM IST)."
+      message: "Automated backup schedule configured for " + allList.join(", ") + " (" + freq + " - Saturday 6:00 PM IST)."
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     Logger.log("handleSetupBackupSchedule error: " + err.message);
@@ -2521,8 +2640,19 @@ function runScheduledCloudBackup(scheduleType) {
       rawSettings = readSettingsFromSheet(ss);
     }
 
-    var configuredTarget = PropertiesService.getScriptProperties().getProperty("BACKUP_TARGET_EMAIL");
-    var targetEmail = (configuredTarget || (rawSettings && rawSettings.company && rawSettings.company.email) || "kandukurijagan99@gmail.com").trim().toLowerCase();
+    var props = PropertiesService.getScriptProperties();
+    var sched = (rawSettings && rawSettings.backupSchedule) || {};
+    var recipients = parseBackupRecipients([
+      sched.targetEmail,
+      sched.clientEmail,
+      sched.recipients,
+      props.getProperty("BACKUP_TARGET_EMAIL"),
+      props.getProperty("BACKUP_CLIENT_EMAIL"),
+      props.getProperty("BACKUP_RECIPIENTS"),
+      rawSettings && rawSettings.company && rawSettings.company.email,
+      "kandukurijagan99@gmail.com"
+    ]);
+    var targetEmail = recipients.join(",");
 
     var backupObj = {
       app: "Aaryan Aqua GST Billing & Store Management",
@@ -2560,6 +2690,7 @@ function runScheduledCloudBackup(scheduleType) {
 
     handleEmailBackupRequest({
       email: targetEmail,
+      recipients: recipients,
       backup: backupObj,
       excelBlob: excelBlob,
       scheduleType: scheduleType
