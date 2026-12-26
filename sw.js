@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.59.0-auto-pair-party';
+const CACHE_NAME = 'aaryan-aqua-v5.60.0-gdrive-jwt-upload';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
