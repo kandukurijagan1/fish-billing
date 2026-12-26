@@ -463,14 +463,41 @@
       return { ok: true, session: data?.session || null, user: data?.user || null };
     },
 
+    clearStoredAuthTokens() {
+      const clearStore = (store) => {
+        if (!store || typeof store.length !== "number") return;
+        const keys = [];
+        for (let i = 0; i < store.length; i++) {
+          const k = store.key(i);
+          if (k && (k.startsWith("sb-") && k.includes("auth-token") || k === "supabase.auth.token")) {
+            keys.push(k);
+          }
+        }
+        keys.forEach(k => { try { store.removeItem(k); } catch (_) {} });
+      };
+      try { if (typeof localStorage !== "undefined") clearStore(localStorage); } catch (_) {}
+      try { if (typeof sessionStorage !== "undefined") clearStore(sessionStorage); } catch (_) {}
+    },
+
     async signOut() {
       invalidateAuthCache();
       invalidatePartiesCache();
       this.teardownRealtimeSubscription();
+      // Synchronously purge persisted Supabase JWT tokens so an instant reload can NEVER reopen!
+      this.clearStoredAuthTokens();
       const sb = initClient();
       if (!sb || !sb.auth) return { ok: true };
-      const { error } = await sb.auth.signOut();
-      if (error) return { ok: false, error };
+      try {
+        const { error } = await sb.auth.signOut({ scope: "local" });
+        if (error) {
+          this.clearStoredAuthTokens();
+          return { ok: false, error };
+        }
+      } catch (err) {
+        this.clearStoredAuthTokens();
+        return { ok: false, error: err };
+      }
+      this.clearStoredAuthTokens();
       return { ok: true };
     },
 

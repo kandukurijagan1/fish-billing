@@ -4066,6 +4066,9 @@ window.triggerDatabaseSync = async function(forceReload = false) {
               localStorage.setItem("authorized_users", JSON.stringify(setRes.settings.authorizedUsers));
             }
           } catch(e){}
+          if (Array.isArray(setRes.settings.authorizedUsers) && typeof window.enforceCurrentUserAuthorization === 'function') {
+            window.enforceCurrentUserAuthorization(setRes.settings.authorizedUsers);
+          }
           if (typeof window.renderUserManagerTable === 'function') {
             window.renderUserManagerTable();
           }
@@ -5012,6 +5015,9 @@ window._handleSupabaseRealtimeEvent = function(event) {
         try { localStorage.setItem("settings", JSON.stringify(globalSettings)); } catch(e){}
         if (Array.isArray(stData.authorizedUsers)) {
           try { localStorage.setItem("authorized_users", JSON.stringify(stData.authorizedUsers)); } catch(e){}
+          if (typeof window.enforceCurrentUserAuthorization === 'function') {
+            window.enforceCurrentUserAuthorization(stData.authorizedUsers);
+          }
         }
         if (typeof window.renderUserManagerTable === 'function') {
           window.renderUserManagerTable();
@@ -5291,6 +5297,7 @@ window.savePersistentAuthSession = function(userObj) {
     localStorage.setItem("aaryan_auth_session", JSON.stringify(sessionData));
     localStorage.setItem("app_authenticated", "true");
     localStorage.setItem("app_locked", "false");
+    localStorage.removeItem("explicitly_logged_out");
     localStorage.removeItem("session_timed_out");
     localStorage.removeItem("manual_locked");
     localStorage.setItem("last_active_time", now.toString());
@@ -5315,8 +5322,9 @@ window.savePersistentAuthSession = function(userObj) {
 
 window.getPersistentAuthSession = function() {
   try {
-    // 1. If explicitly locked or timed out, do NOT return active session!
-    if (localStorage.getItem("app_locked") === "true" ||
+    // 1. If explicitly logged out, locked, or timed out, do NOT return active session!
+    if (localStorage.getItem("explicitly_logged_out") === "true" ||
+        localStorage.getItem("app_locked") === "true" ||
         localStorage.getItem("session_timed_out") === "true" ||
         sessionStorage.getItem("session_timed_out") === "true" ||
         sessionStorage.getItem("manual_locked") === "true") {
@@ -5358,13 +5366,74 @@ window.clearPersistentAuthSession = function(reason = "logout") {
   try {
     localStorage.removeItem("aaryan_auth_session");
     localStorage.removeItem("app_authenticated");
+    localStorage.removeItem("last_logged_in_email");
+    localStorage.removeItem("last_logged_in_name");
+    localStorage.removeItem("authenticated_user_email");
+    localStorage.removeItem("last_active_time");
+    localStorage.removeItem("remember_me");
+    localStorage.removeItem("saved_username");
+    localStorage.removeItem("is_demo_mode");
     localStorage.setItem("app_locked", "true");
+    if (reason === "logout" || reason === "suspended" || reason === "revoked" || reason === "session_expired") {
+      localStorage.setItem("explicitly_logged_out", "true");
+    }
     if (reason === "inactivity_timeout") {
       localStorage.setItem("session_timed_out", "true");
       sessionStorage.setItem("session_timed_out", "true");
     }
     sessionStorage.clear();
   } catch (e) {}
+};
+
+// Immediately kick out suspended/revoked accounts and live-sync role changes across open tabs/devices!
+window.enforceCurrentUserAuthorization = function(authUsersList) {
+  try {
+    if (typeof isLocked !== 'undefined' && isLocked) return true;
+    const isSessionAuth = sessionStorage.getItem("session_authenticated") === "true";
+    const curEmail = (sessionStorage.getItem("current_user_email") || "").toLowerCase().trim();
+    if (!isSessionAuth || !curEmail) return true;
+    const mainAdminNorm = (window.AUTHORIZED_LOGIN_EMAIL || "kandukurijagan99@gmail.com").toLowerCase().trim();
+    if (curEmail === mainAdminNorm) return true;
+    const isDemoNow = sessionStorage.getItem("is_demo_mode") === "true" || sessionStorage.getItem("current_user_role") === "viewer";
+    if (isDemoNow) return true;
+    if (!Array.isArray(authUsersList)) return true;
+
+    const matched = authUsersList.find(u => u && String(u.email || "").toLowerCase().trim() === curEmail);
+    if (!matched) {
+      if (typeof window.triggerUserLogout === 'function') window.triggerUserLogout(false, "revoked");
+      return false;
+    }
+    const status = String(matched.status || "active").toLowerCase().trim();
+    if (status === "suspended" || status === "blocked" || status === "inactive") {
+      if (typeof window.triggerUserLogout === 'function') window.triggerUserLogout(false, "suspended");
+      return false;
+    }
+
+    const nextRole = (typeof window.resolveAllowedUserRole === 'function')
+      ? window.resolveAllowedUserRole(matched.role, false)
+      : (matched.role || "customer");
+    const prevRole = (sessionStorage.getItem("current_user_role") || "").toLowerCase().trim();
+    if (nextRole !== prevRole) {
+      sessionStorage.setItem("current_user_role", nextRole);
+      try {
+        const raw = localStorage.getItem("aaryan_auth_session");
+        if (raw) {
+          const sess = JSON.parse(raw);
+          if (sess && String(sess.email || "").toLowerCase().trim() === curEmail) {
+            sess.role = nextRole;
+            localStorage.setItem("aaryan_auth_session", JSON.stringify(sess));
+          }
+        }
+      } catch (_) {}
+      if (typeof window.applyRolePermissions === 'function') window.applyRolePermissions(nextRole);
+      if (typeof showFloatingToast === 'function') {
+        showFloatingToast(`ℹ️ Your access role was updated to "${nextRole === 'admin' ? 'Full Access Client' : nextRole}".`, "info", 4500);
+      }
+    }
+    return true;
+  } catch (e) {
+    return true;
+  }
 };
 
 // Safe helper to determine current user role
@@ -6329,34 +6398,10 @@ function initializeApp() {
         if (Array.isArray(authUsers)) {
           window.saveAuthorizedUsersList(authUsers, true);
 
-          // CRITICAL: Check if current logged-in user is an active authorized Admin/Staff
-          const curEmail = (sessionStorage.getItem("current_user_email") || localStorage.getItem("last_logged_in_email") || "").toLowerCase().trim();
-          if (curEmail && typeof window.isUserAuthorizedByAdmin === 'function' && window.isUserAuthorizedByAdmin(curEmail)) {
-            const matched = authUsers.find(u => (u.email || "").toLowerCase().trim() === curEmail);
-            if (matched && String(matched.status || "active").toLowerCase().trim() === "active") {
-              const isOwnerEarly = (curEmail === "kandukurijagan99@gmail.com");
-              const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(matched.role, isOwnerEarly) : (isOwnerEarly ? "super_admin" : (matched.role && matched.role !== "super_admin" ? matched.role : "customer"));
-              const name = isOwnerEarly ? "Jagan Kandukuri" : (matched.name || curEmail.split("@")[0]);
-              console.log("[AUTH] Auto-upgrading active authorized user from cloud:", curEmail, role);
-              sessionStorage.removeItem("is_demo_mode");
-              localStorage.removeItem("is_demo_mode");
-              sessionStorage.setItem("is_demo_mode", "false");
-              localStorage.setItem("is_demo_mode", "false");
-              sessionStorage.setItem("current_user_role", role);
-              sessionStorage.setItem("current_user_name", name);
-              if (typeof window.savePersistentAuthSession === 'function') {
-                window.savePersistentAuthSession({ email: curEmail, name, role, isMainAdmin: false });
-              }
-              if (typeof window.applyRolePermissions === 'function') {
-                window.applyRolePermissions(role);
-              }
-              if (typeof window.fetchCloudDatabase === 'function') {
-                window.fetchCloudDatabase(true);
-              }
-              if (typeof window.initSupabaseRealtimeStream === 'function') {
-                window.initSupabaseRealtimeStream();
-              }
-            }
+          // CRITICAL: Enforce live suspension / revocation / role changes ONLY for an active unlocked session!
+          // NEVER auto-login from stale localStorage.last_logged_in_email!
+          if (!isLocked && sessionStorage.getItem("session_authenticated") === "true" && typeof window.enforceCurrentUserAuthorization === 'function') {
+            window.enforceCurrentUserAuthorization(authUsers);
           }
         }
       }
@@ -6559,12 +6604,13 @@ function initializeApp() {
     window.cleanStorageOfUnauthorizedUsers();
   }
 
-  const savedSession = (!isTimedOut && !isAppLocked && !isManuallyLocked && typeof window.getPersistentAuthSession === 'function')
+  const isExplicitlyLoggedOut = localStorage.getItem("explicitly_logged_out") === "true";
+  const savedSession = (!isExplicitlyLoggedOut && !isTimedOut && !isAppLocked && !isManuallyLocked && typeof window.getPersistentAuthSession === 'function')
     ? window.getPersistentAuthSession()
     : null;
 
   let canStayUnlocked = false;
-  let candidateEmail = (!isTimedOut && !isAppLocked && !isManuallyLocked)
+  let candidateEmail = (!isExplicitlyLoggedOut && !isTimedOut && !isAppLocked && !isManuallyLocked)
     ? (savedSession?.email || sessionStorage.getItem("current_user_email") || "").toLowerCase().trim()
     : "";
 
@@ -6600,9 +6646,9 @@ function initializeApp() {
     window.initSupabaseAuthListener();
   }
 
-  // FREE VIEW MODE: If user logged in with their Google account into demo mode, KEEP THEM UNLOCKED across reloads!
+  // FREE VIEW MODE: Stay unlocked on reload ONLY if not logged out, locked, or timed out!
   const hasRealViewerEmail = candidateEmail && candidateEmail.includes("@") && !candidateEmail.includes("viewer.com") && !candidateEmail.endsWith("@viewer");
-  if (isDemoSession && hasRealViewerEmail && !isCandidateAuthorized && !isManuallyLocked && !lockoutStatus.locked) {
+  if (isDemoSession && hasRealViewerEmail && !isCandidateAuthorized && !isExplicitlyLoggedOut && !isAppLocked && !isTimedOut && !isManuallyLocked && !lockoutStatus.locked) {
     canStayUnlocked = true;
     isLocked = false;
     localStorage.removeItem("app_locked");
@@ -6692,9 +6738,25 @@ function initializeApp() {
     if (typeof window.applyRolePermissions === 'function') {
       window.applyRolePermissions(roleToApply);
     }
+    // Verify real Supabase Auth JWT session exists (prevents stale localStorage from bypassing login!)
+    if (!isDemoSession && window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.getSession === 'function') {
+      window.SupabaseDB.getSession().then(res => {
+        const sbUser = res && res.session && res.session.user;
+        if (!sbUser || sbUser.is_anonymous || !sbUser.email) {
+          console.warn("[AUTH] No active Supabase Auth session on reload. Requiring login.");
+          if (typeof window.triggerUserLogout === 'function') window.triggerUserLogout(false, "session_expired");
+          return;
+        }
+        const sbEmail = String(sbUser.email).toLowerCase().trim();
+        if (candidateEmail && sbEmail !== candidateEmail) {
+          console.warn("[AUTH] Session email mismatch on reload. Requiring login.");
+          if (typeof window.triggerUserLogout === 'function') window.triggerUserLogout(false, "session_expired");
+        }
+      }).catch(() => {});
+    }
   } else {
     // STRICT LOCKOUT: System must remain securely locked behind authentication overlay!
-    const lockReason = isTimedOut ? "inactivity_timeout" : (isManuallyLocked ? "manual" : "initial");
+    const lockReason = isTimedOut ? "inactivity_timeout" : (isManuallyLocked ? "manual" : (isExplicitlyLoggedOut ? "logout" : "initial"));
     triggerLockOverlay(lockReason, false);
     document.body.classList.add("app-is-locked");
     const overlay = document.getElementById("lock-screen-overlay");
@@ -20891,6 +20953,7 @@ function unlockSystemSilently(shouldBroadcast = false) {
   isLocked = false;
   localStorage.setItem("app_locked", "false");
   localStorage.setItem("app_authenticated", "true");
+  localStorage.removeItem("explicitly_logged_out");
   sessionStorage.setItem("session_authenticated", "true");
   sessionStorage.setItem("manual_locked", "false");
   localStorage.removeItem("manual_locked");
@@ -20982,17 +21045,49 @@ window.triggerManualLock = function(shouldBroadcast = true) {
   }
 };
 
-window.triggerUserLogout = function(shouldBroadcast = true) {
-  if (window.SupabaseDB && typeof window.SupabaseDB.signOut === 'function') {
-    window.SupabaseDB.signOut().catch(() => {});
-  }
-  sessionStorage.clear();
-  localStorage.setItem("app_locked", "true");
-  localStorage.removeItem("app_authenticated");
-  localStorage.removeItem("is_demo_mode");
-  sessionStorage.removeItem("is_demo_mode");
-  localStorage.removeItem("aaryan_auth_session");
+window.triggerUserLogout = async function(shouldBroadcast = true, reason = "logout") {
+  // 1. Immediately invalidate in-flight syncs & lock UI synchronously BEFORE any async signOut
+  window._syncEpoch = (window._syncEpoch || 0) + 1;
+  activeSyncPromise = null;
+  window._lastCloudSyncTimestamp = null;
+  window._syncCursors = { invoices: null, products: null, customers: null };
   isLocked = true;
+  clearTimeout(autolockInterval);
+
+  if (window.SupabaseDB && typeof window.SupabaseDB.clearStoredAuthTokens === 'function') {
+    window.SupabaseDB.clearStoredAuthTokens();
+  }
+  if (window.SupabaseDB && typeof window.SupabaseDB.teardownRealtimeSubscription === 'function') {
+    window.SupabaseDB.teardownRealtimeSubscription();
+  }
+
+  // 2. Purge ALL auth & cached business records so next user / reload cannot open stale session or data!
+  try { sessionStorage.clear(); } catch (_) {}
+  [
+    "app_authenticated", "aaryan_auth_session", "is_demo_mode",
+    "last_logged_in_email", "last_logged_in_name", "authenticated_user_email",
+    "last_active_time", "remember_me", "saved_username", "manual_locked",
+    "session_timed_out", "invoices", "invoices_db", "products", "products_db",
+    "parties", "parties_db", "settings", "authorized_users", "user_activity_map"
+  ].forEach(k => { try { localStorage.removeItem(k); } catch (_) {} });
+  localStorage.setItem("app_locked", "true");
+  localStorage.setItem("explicitly_logged_out", "true");
+
+  invoicesDb = [];
+  productsDb = [];
+  partiesDb = [];
+  window.invoicesDb = [];
+  window.productsDb = [];
+  window.partiesDb = [];
+  window._lastInvFingerprint = '0_';
+  window._lastProdFingerprint = '0_';
+  window._lastCustFingerprint = '0_';
+  if (window.TurboIndexedDB) {
+    try { if (window.TurboIndexedDB.saveAllInvoices) window.TurboIndexedDB.saveAllInvoices([]); } catch (_) {}
+    try { if (window.TurboIndexedDB.saveAllProducts) window.TurboIndexedDB.saveAllProducts([]); } catch (_) {}
+    try { if (window.TurboIndexedDB.saveAllParties) window.TurboIndexedDB.saveAllParties([]); } catch (_) {}
+  }
+
   document.body.classList.add("app-is-locked");
 
   const overlay = document.getElementById("lock-screen-overlay");
@@ -21023,18 +21118,41 @@ window.triggerUserLogout = function(shouldBroadcast = true) {
   const sessionStatusText = document.getElementById("login-session-status-text");
   if (sessionStatusBanner && sessionStatusText) {
     sessionStatusBanner.style.display = "block";
-    sessionStatusBanner.style.background = "rgba(168, 85, 247, 0.15)";
-    sessionStatusBanner.style.border = "1px solid rgba(168, 85, 247, 0.35)";
-    sessionStatusBanner.style.color = "#c084fc";
-    sessionStatusText.innerHTML = '<i class="fa-solid fa-arrow-right-from-bracket"></i> You have signed out successfully.';
+    if (reason === "suspended" || reason === "revoked") {
+      sessionStatusBanner.style.background = "rgba(239, 68, 68, 0.16)";
+      sessionStatusBanner.style.border = "1px solid rgba(239, 68, 68, 0.45)";
+      sessionStatusBanner.style.color = "#fda4af";
+      sessionStatusText.innerHTML = reason === "suspended"
+        ? '<i class="fa-solid fa-user-lock"></i> Your account has been suspended by the Main Administrator.'
+        : '<i class="fa-solid fa-ban"></i> Your account access has been revoked by the Main Administrator.';
+    } else if (reason === "session_expired") {
+      sessionStatusBanner.style.background = "rgba(245, 158, 11, 0.15)";
+      sessionStatusBanner.style.border = "1px solid rgba(245, 158, 11, 0.35)";
+      sessionStatusBanner.style.color = "#fcd34d";
+      sessionStatusText.innerHTML = '<i class="fa-solid fa-clock"></i> Your login session expired. Please sign in again.';
+    } else {
+      sessionStatusBanner.style.background = "rgba(168, 85, 247, 0.15)";
+      sessionStatusBanner.style.border = "1px solid rgba(168, 85, 247, 0.35)";
+      sessionStatusBanner.style.color = "#c084fc";
+      sessionStatusText.innerHTML = '<i class="fa-solid fa-arrow-right-from-bracket"></i> You have signed out successfully.';
+    }
   }
 
   if (shouldBroadcast) {
     broadcastAuthEvent("LOGOUT");
   }
 
+  if (window.SupabaseDB && typeof window.SupabaseDB.signOut === 'function') {
+    try { await window.SupabaseDB.signOut(); } catch (_) {}
+  }
+
   if (typeof showFloatingToast === 'function') {
-    showFloatingToast("👋 You have been logged out.", 3000);
+    const toastMsg = reason === "suspended"
+      ? "⛔ Account suspended by Main Admin — signed out."
+      : (reason === "revoked"
+        ? "⛔ Account access revoked — signed out."
+        : (reason === "session_expired" ? "⚠️ Session expired — please sign in again." : "👋 You have been logged out securely."));
+    showFloatingToast(toastMsg, (reason === "suspended" || reason === "revoked") ? "error" : "info", 3500);
   }
 };
 
@@ -21944,14 +22062,48 @@ window.initSupabaseAuthListener = function() {
   if (!window.SupabaseDB || typeof window.SupabaseDB.onAuthStateChange !== 'function') return;
   window._supabaseAuthListenerBound = true;
 
-  const syncSupabaseSession = async (session) => {
+  const isOAuthCallbackUrl = () => {
+    try {
+      const h = String(window.location.hash || "");
+      const s = String(window.location.search || "");
+      return h.includes("access_token=") || h.includes("refresh_token=") || s.includes("code=");
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const syncSupabaseSession = async (session, eventName = "INITIAL_SESSION") => {
     const user = session?.user;
     if (!user || !user.email || user.is_anonymous) return;
-    const isManuallyLocked = sessionStorage.getItem("manual_locked") === "true" || localStorage.getItem("manual_locked") === "true";
-    if (isManuallyLocked) return;
 
-    const authCheck = await window.SupabaseDB.checkAuthorizedUser();
+    const oauthCallback = isOAuthCallbackUrl();
+    if (oauthCallback) {
+      try { localStorage.removeItem("explicitly_logged_out"); } catch (_) {}
+    }
+
+    const isExplicitLogout = localStorage.getItem("explicitly_logged_out") === "true";
+    const isAppLockedNow = localStorage.getItem("app_locked") === "true";
+    const isTimedOutNow = localStorage.getItem("session_timed_out") === "true" || sessionStorage.getItem("session_timed_out") === "true";
+    const isManuallyLocked = sessionStorage.getItem("manual_locked") === "true" || localStorage.getItem("manual_locked") === "true";
+
+    // NEVER silently reopen after logout, lock, or inactivity timeout!
+    if (!oauthCallback && (isExplicitLogout || isAppLockedNow || isTimedOutNow || isManuallyLocked)) {
+      if (isExplicitLogout && window.SupabaseDB && typeof window.SupabaseDB.signOut === 'function') {
+        window.SupabaseDB.signOut().catch(() => {});
+      }
+      return;
+    }
+
+    const authCheck = await window.SupabaseDB.checkAuthorizedUser(true);
     const displayName = user.user_metadata?.full_name || user.user_metadata?.name || user.email.split("@")[0];
+    const normEmail = String(user.email).toLowerCase().trim();
+    const isOwner = normEmail === (window.AUTHORIZED_LOGIN_EMAIL || "kandukurijagan99@gmail.com").toLowerCase().trim();
+
+    if (!isOwner && typeof window.isUserSuspendedByAdmin === 'function' && window.isUserSuspendedByAdmin(normEmail)) {
+      if (typeof window.triggerUserLogout === 'function') window.triggerUserLogout(false, "suspended");
+      return;
+    }
+
     if (authCheck && authCheck.authorized) {
       window.verifyAndAuthorizeUser(authCheck.email, displayName);
       if (typeof window.initSupabaseRealtimeStream === 'function') {
@@ -21963,20 +22115,30 @@ window.initSupabaseAuthListener = function() {
       if (typeof triggerDatabaseSync === 'function') {
         triggerDatabaseSync(true);
       }
-    } else if (typeof window.loginAsFreeViewer === 'function') {
-      window.loginAsFreeViewer({ email: user.email, name: displayName });
+    } else if (eventName === "SIGNED_IN" && oauthCallback && typeof window.loginAsFreeViewer === 'function') {
+      // Only open View-Only Demo Mode on an explicit fresh Google sign-in — never silently for suspended/logged-out reloads!
+      window.loginAsFreeViewer({ email: normEmail, name: displayName });
+    } else if (!isOwner && !isLocked && sessionStorage.getItem("session_authenticated") === "true") {
+      // User lost authorization in Supabase allowlist (suspended or removed)
+      if (typeof window.triggerUserLogout === 'function') window.triggerUserLogout(false, "suspended");
     }
   };
 
   window.SupabaseDB.onAuthStateChange((event, session) => {
+    if (event === 'SIGNED_OUT') {
+      if (!isLocked && typeof window.triggerUserLogout === 'function') {
+        window.triggerUserLogout(false, "logout");
+      }
+      return;
+    }
     if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session) {
-      syncSupabaseSession(session).catch(() => {});
+      syncSupabaseSession(session, event).catch(() => {});
     }
   });
 
   if (typeof window.SupabaseDB.getSession === 'function') {
     window.SupabaseDB.getSession().then(res => {
-      if (res && res.session) syncSupabaseSession(res.session).catch(() => {});
+      if (res && res.session) syncSupabaseSession(res.session, "INITIAL_SESSION").catch(() => {});
     }).catch(() => {});
   }
 };
@@ -22007,6 +22169,7 @@ window.getGoogleOAuthRedirectUri = function() {
 };
 
 window.triggerDirectGoogleAuth = async function() {
+  try { localStorage.removeItem("explicitly_logged_out"); } catch (_) {}
   const errBlock = document.getElementById("login-error-message");
   if (errBlock) errBlock.classList.add("hidden");
 
