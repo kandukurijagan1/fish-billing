@@ -926,6 +926,25 @@
 
       <section id="view-dashboard" class="content-view">
 
+        <!-- Phase 2: Responsive Dashboard Quick Actions -->
+        <div id="dashboard-quick-actions-bar" role="navigation" aria-label="Quick Actions" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px;margin-bottom:14px;">
+          <button type="button" class="btn btn-primary" onclick="switchTab('billing')" style="min-height:44px;justify-content:center;font-weight:700;">
+            <i class="fa-solid fa-plus"></i> New Invoice
+          </button>
+          <button type="button" class="btn btn-cyan" onclick="switchTab('history')" style="min-height:44px;justify-content:center;font-weight:700;">
+            <i class="fa-solid fa-indian-rupee-sign"></i> Record Payment
+          </button>
+          <button type="button" class="btn btn-light" onclick="switchTab('customers')" style="min-height:44px;justify-content:center;font-weight:700;border:1px solid #cbd5e1;background:#fff;color:#0f172a;">
+            <i class="fa-solid fa-users"></i> Customer Ledger
+          </button>
+          <button type="button" class="btn btn-light" onclick="switchTab('products')" style="min-height:44px;justify-content:center;font-weight:700;border:1px solid #cbd5e1;background:#fff;color:#0f172a;">
+            <i class="fa-solid fa-boxes-stacked"></i> Inventory
+          </button>
+          <button type="button" class="btn btn-light" onclick="switchTab('history')" style="min-height:44px;justify-content:center;font-weight:700;border:1px solid #cbd5e1;background:#fff;color:#0f172a;">
+            <i class="fa-solid fa-clock-rotate-left"></i> Invoice History
+          </button>
+        </div>
+
         <!-- Hero Welcome & Quick Action Card -->
 
         <div class="dashboard-hero-card">
