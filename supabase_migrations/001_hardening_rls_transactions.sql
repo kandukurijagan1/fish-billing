@@ -551,6 +551,9 @@ $$;
 revoke all on function public.get_payment_receipt(text) from public, anon;
 grant execute on function public.get_payment_receipt(text) to authenticated;
 
+-- Drop previous signature first so changing parameter defaults never triggers ERROR 42P13
+drop function if exists public.create_invoice_atomic(jsonb, text);
+
 -- 15. Atomic invoice creation RPC (strict idempotency + request_hash + inventory policy + stock validation)
 create or replace function public.create_invoice_atomic(
   p_invoice jsonb,

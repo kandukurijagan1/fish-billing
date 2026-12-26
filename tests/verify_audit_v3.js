@@ -40,7 +40,7 @@ const migSrc = rd('supabase_migrations/001_hardening_rls_transactions.sql');
     assert(adapterSrc.includes('async fetchInvoicePaymentState('), 'Must expose reconciliation reader');
     const payBlock = idxSrc.slice(idxSrc.indexOf('window.persistPaymentWithRpcFallback = function'), idxSrc.indexOf('window.verifyInvoiceTokenSecure = async function'));
     assert(payBlock.includes('getOrCreatePendingPaymentKey'), 'Must persist payment key across retries');
-    assert(payBlock.includes('fetchInvoicePaymentState'), 'Must reconcile uncertain payment outcomes');
+    assert(payBlock.includes('getPaymentReceipt'), 'Must reconcile uncertain payment outcomes via getPaymentReceipt');
     assert(!payBlock.includes('.catch(() => {\n      window.persistWithOutbox') && !payBlock.includes('.catch(() => {\r\n      window.persistWithOutbox'), 'Must not blindly upsert on payment exception');
 
     // Behavioral check: same payment intent always returns the exact same persistent key
