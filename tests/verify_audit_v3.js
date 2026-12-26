@@ -109,7 +109,7 @@ const migSrc = rd('supabase_migrations/001_hardening_rls_transactions.sql');
   });
 
   await test('5. Invoice sequence formatter does NOT truncate at 9999 -> 10000 boundary', () => {
-    assert(migSrc.includes('when length(v_next::text) >= greatest(4, least(10, coalesce(p_pad, 4))) then v_next::text'), 'SQL next_invoice_number must bypass lpad when number exceeds min width');
+    assert(migSrc.includes('when length(v_next::text) >= v_width then v_next::text') || migSrc.includes('when length(v_next::text) >= greatest(4, least(10, coalesce(p_pad, 4))) then v_next::text'), 'SQL next_invoice_number must bypass lpad when number exceeds min width');
     // Simulate SQL expression behavior across 1, 9999, 10000, 123456
     const fmt = (n, pad = 4, prefix = '') => {
       const s = String(n);
