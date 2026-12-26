@@ -19831,12 +19831,28 @@ window.savePartyModal = function(e, andAddAnother = false) {
     localStorage.setItem("deleted_party_ids", JSON.stringify(dpi));
   } catch(e){}
 
+  let pairedParty = null;
   if (id) {
     const idx = partiesDb.findIndex(p => p.id === id);
     if (idx > -1) partiesDb[idx] = party;
     else partiesDb.push(party);
   } else {
     partiesDb.push(party);
+    // Automatically mirror newly added customer into the counterpart list (Receiver <-> Consignee)
+    // using a separate unique ID so deleting one later never deletes the other!
+    const primaryType = String(party.type || "receiver").toLowerCase().trim();
+    const counterpartType = (primaryType === "consignee") ? "receiver" : "consignee";
+    const normName = String(party.name || "").toLowerCase().trim();
+    const alreadyExists = normName && partiesDb.some(p => p && String(p.name || "").toLowerCase().trim() === normName && String(p.type || "receiver").toLowerCase().trim() === counterpartType);
+    if (!alreadyExists) {
+      pairedParty = {
+        ...party,
+        id: `${party.id}_${counterpartType}`,
+        type: counterpartType,
+        updatedAt: new Date().toISOString()
+      };
+      partiesDb.push(pairedParty);
+    }
   }
   window.partiesDb = partiesDb;
 
@@ -19848,6 +19864,9 @@ window.savePartyModal = function(e, andAddAnother = false) {
   // Direct Push to Supabase Cloud Database (< 50ms) with guaranteed outbox fallback
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
     window.persistWithOutbox(window.SupabaseDB.upsertCustomer(party), "save_parties", { parties: [party] }, "customer");
+    if (pairedParty) {
+      window.persistWithOutbox(window.SupabaseDB.upsertCustomer(pairedParty), "save_parties", { parties: [pairedParty] }, "customer");
+    }
   }
 
   renderPartiesLists(partiesDb);
