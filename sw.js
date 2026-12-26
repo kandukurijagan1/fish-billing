@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.92.0-recent-wired';
+const CACHE_NAME = 'aaryan-aqua-v5.93.0-recent-final';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
