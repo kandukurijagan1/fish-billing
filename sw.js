@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.80.0-direct-pdf-btn';
+const CACHE_NAME = 'aaryan-aqua-v5.81.0-thermal-align';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
