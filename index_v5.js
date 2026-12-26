@@ -14807,9 +14807,38 @@ window.clearPendingPaymentKey = function(invId, paymentFingerprint) {
 window.persistInvoiceAtomicOrUpsert = function(inv) {
   if (!window.SupabaseDB || !window.SupabaseDB.isConfigured() || !inv) return;
   const requireAtomic = window.REQUIRE_ATOMIC_FINANCIAL_RPCS === true;
-  const isNewAtomic = !inv._isEdit && !inv._syncedFromCloud && typeof window.SupabaseDB.createInvoiceAtomic === 'function' && Array.isArray(inv.items) && inv.items.length > 0;
+  const isSynced = Boolean(inv._syncedFromCloud);
+  if (isSynced) return;
+
+  // Edited invoices: MUST go through update_invoice_atomic() (adjusts stock deltas + preserves payments)
+  if (inv._isEdit && typeof window.SupabaseDB.updateInvoiceAtomic === 'function') {
+    const editId = inv.id || inv.invoiceNo;
+    const editKey = inv.editIdempotencyKey || _makeStableUuidKey(`edit_${editId}`);
+    inv.editIdempotencyKey = editKey;
+    Promise.resolve(window.SupabaseDB.updateInvoiceAtomic(editId, inv, editKey)).then(res => {
+      if (res && res.ok) {
+        delete inv.editIdempotencyKey;
+        return;
+      }
+      if (res && res.uncertain) {
+        if (typeof showFloatingToast === 'function') {
+          showFloatingToast('⏳ Invoice edit confirmation pending — keeping the same safe idempotency key (no duplicate stock change).', 'warning', 6000);
+        }
+        return;
+      }
+      const errMsg = res?.error?.message || "Database rejected invoice edit";
+      if (typeof showFloatingToast === 'function') showFloatingToast(`⛔ Invoice edit rejected: ${errMsg}`, "error", 5500);
+    }).catch(() => {
+      if (typeof showFloatingToast === 'function') {
+        showFloatingToast('⏳ Invoice edit outcome uncertain — kept safe idempotency key for reconciliation.', 'warning', 6000);
+      }
+    });
+    return;
+  }
+
+  const isNewAtomic = !inv._isEdit && typeof window.SupabaseDB.createInvoiceAtomic === 'function' && Array.isArray(inv.items) && inv.items.length > 0;
   if (!isNewAtomic) {
-    if (requireAtomic && !inv._isEdit && Array.isArray(inv.items) && inv.items.length > 0) {
+    if (requireAtomic && Array.isArray(inv.items) && inv.items.length > 0) {
       if (typeof showFloatingToast === 'function') showFloatingToast('⛔ Atomic invoice RPC required but unavailable.', 'error', 5000);
       return;
     }
@@ -14919,6 +14948,34 @@ window.persistPaymentWithRpcFallback = function(inv, amount, mode, idemKey = nul
     return;
   }
   window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+};
+
+window.cancelInvoiceAtomicOrError = async function(invoiceId, reason = '', idempotencyKey = null) {
+  if (!window.SupabaseDB || typeof window.SupabaseDB.cancelInvoiceAtomic !== 'function' || !invoiceId) {
+    return { ok: false, error: { message: 'Atomic cancellation RPC unavailable' } };
+  }
+  const key = idempotencyKey || _makeStableUuidKey(`cancel_${invoiceId}`);
+  const res = await window.SupabaseDB.cancelInvoiceAtomic(invoiceId, reason || 'Cancelled by administrator', key);
+  if (res && res.ok) {
+    const refundDue = Number(res.data?.refund_due || 0);
+    if (typeof showFloatingToast === 'function') {
+      const msg = refundDue > 0
+        ? `✅ Invoice cancelled & stock restored. Refund due: ₹${refundDue.toFixed(2)}.`
+        : '✅ Invoice cancelled & stock restored cleanly.';
+      showFloatingToast(msg, 'success', 5000);
+    }
+    return res;
+  }
+  if (res && res.uncertain) {
+    if (typeof showFloatingToast === 'function') {
+      showFloatingToast('⏳ Cancellation confirmation pending — retry uses the same safe idempotency key.', 'warning', 6000);
+    }
+    return res;
+  }
+  if (typeof showFloatingToast === 'function') {
+    showFloatingToast(`⛔ Cancellation rejected: ${res?.error?.message || 'Permission or validation error'}`, 'error', 5500);
+  }
+  return res;
 };
 
 window.verifyInvoiceTokenSecure = async function(token) {
