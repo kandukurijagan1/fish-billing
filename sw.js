@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.97.0-strict-reload-auth';
+const CACHE_NAME = 'aaryan-aqua-v5.98.0-hide-mode-badge';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
