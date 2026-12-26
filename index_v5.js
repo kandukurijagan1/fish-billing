@@ -14875,20 +14875,20 @@ window.persistPaymentWithRpcFallback = function(inv, amount, mode, idemKey = nul
       : window.getOrCreatePendingPaymentKey(invId, fingerprint);
 
     const handleUncertainPayment = async () => {
-      // Reconcile uncertain payment outcome directly from Supabase before retrying!
-      if (typeof window.SupabaseDB.fetchInvoicePaymentState === 'function') {
-        const rec = await window.SupabaseDB.fetchInvoicePaymentState(invId);
-        if (rec && rec.ok && rec.invoice) {
-          const remotePaid = Number(rec.invoice.paid_amount || 0);
-          const localPaid = Number(inv.paidAmount || 0);
-          if (Math.abs(remotePaid - localPaid) <= 0.01) {
+      // Exact-receipt reconciliation (never guess from aggregate paid_amount!)
+      if (typeof window.SupabaseDB.getPaymentReceipt === 'function') {
+        const rcpt = await window.SupabaseDB.getPaymentReceipt(stableKey);
+        if (rcpt && rcpt.ok && rcpt.found) {
+          const sameInvoice = String(rcpt.invoice_id || '') === String(invId);
+          const sameAmount = Math.abs(Number(rcpt.amount || 0) - payAmt) <= 0.01;
+          if (sameInvoice && sameAmount) {
             window.clearPendingPaymentKey(invId, fingerprint);
             return;
           }
         }
       }
       if (typeof showFloatingToast === 'function') {
-        showFloatingToast('⏳ Payment confirmation pending — keeping the same safe idempotency key for reconciliation (no duplicate charge).', 'warning', 6000);
+        showFloatingToast('⏳ Payment confirmation pending — keeping the same safe idempotency key for receipt verification (no duplicate charge).', 'warning', 6000);
       }
     };
 
