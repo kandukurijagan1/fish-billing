@@ -10,22 +10,46 @@
     let totalSgst = 0;
     let totalIgst = 0;
 
-    (items || []).forEach((item) => {
-      const qty = parseFloat(item.quantity !== undefined ? item.quantity : item.qty) || 0;
-      const rate = parseFloat(item.rate !== undefined ? item.rate : item.price) || 0;
-      const discount = parseFloat(item.discount) || 0;
-      const taxRate = parseFloat(item.taxRate !== undefined ? item.taxRate : (item.gstRate !== undefined ? item.gstRate : (item.gst !== undefined ? item.gst : 0))) || 0;
+    (items || []).forEach((item, idx) => {
+      const qty = parseFloat(item.quantity !== undefined ? item.quantity : item.qty);
+      const resolvedQty = isNaN(qty) ? 0 : qty;
+      const rate = parseFloat(item.rate !== undefined ? item.rate : item.price);
+      const resolvedRate = isNaN(rate) ? 0 : rate;
+      const discount = parseFloat(item.discount);
+      const resolvedDiscount = isNaN(discount) ? 0 : discount;
+      const taxRate = parseFloat(item.taxRate !== undefined ? item.taxRate : (item.gstRate !== undefined ? item.gstRate : (item.gst !== undefined ? item.gst : 0)));
+      const resolvedTaxRate = isNaN(taxRate) ? 0 : taxRate;
 
-      let lineAmount = parseFloat(item.amount);
-      if (isNaN(lineAmount) || lineAmount <= 0) {
-        const lineGross = roundToTwo(qty * rate);
-        const discAmt = roundToTwo(lineGross * (discount / 100));
-        lineAmount = roundToTwo(lineGross - discAmt);
+      if (resolvedQty < 0) {
+        throw new RangeError(`Item ${idx + 1}: quantity cannot be negative (${resolvedQty})`);
       }
+      if (resolvedRate < 0) {
+        throw new RangeError(`Item ${idx + 1}: rate cannot be negative (${resolvedRate})`);
+      }
+      if (resolvedDiscount < 0 || resolvedDiscount > 100) {
+        throw new RangeError(`Item ${idx + 1}: discount must be between 0 and 100 (${resolvedDiscount})`);
+      }
+      if (resolvedTaxRate < 0 || resolvedTaxRate > 100) {
+        throw new RangeError(`Item ${idx + 1}: tax rate must be between 0 and 100 (${resolvedTaxRate})`);
+      }
+
+      // Authoritative recalculation — NEVER trust tampered client-supplied item.amount!
+      const lineGross = roundToTwo(resolvedQty * resolvedRate);
+      const discAmt = roundToTwo(lineGross * (resolvedDiscount / 100));
+      const computedAmount = roundToTwo(lineGross - discAmt);
+
+      if (item.amount !== undefined && item.amount !== null && item.amount !== '') {
+        const suppliedAmount = parseFloat(item.amount);
+        if (!isNaN(suppliedAmount) && Math.abs(suppliedAmount - computedAmount) > 0.01) {
+          throw new RangeError(`Item ${idx + 1}: inconsistent item amount (supplied ${suppliedAmount}, expected ${computedAmount})`);
+        }
+      }
+
+      const lineAmount = computedAmount;
       taxableVal += lineAmount;
 
-      if (taxRate > 0) {
-        const gstAmt = roundToTwo(lineAmount * (taxRate / 100));
+      if (resolvedTaxRate > 0) {
+        const gstAmt = roundToTwo(lineAmount * (resolvedTaxRate / 100));
         if (isLocal) {
           const cgst = roundToTwo(gstAmt / 2);
           const sgst = roundToTwo(gstAmt - cgst);
@@ -59,24 +83,39 @@
     };
   }
 
-  function calculatePaymentSummary(grandTotal, paymentStatus, paidAmount, balancePaid) {
+  function calculatePaymentSummary(grandTotal, paymentStatus, paidAmount, balancePaid, options = {}) {
+    const safeGrandTotal = Number(grandTotal);
+    if (!Number.isFinite(safeGrandTotal) || safeGrandTotal < 0) {
+      throw new RangeError(`Grand total cannot be negative (${grandTotal})`);
+    }
     let resolvedPaidAmount = 0;
     let resolvedBalancePaid = 0;
     const statusNorm = String(paymentStatus || '').trim().toLowerCase();
 
     if (statusNorm === 'paid') {
-      resolvedPaidAmount = grandTotal;
+      resolvedPaidAmount = safeGrandTotal;
     } else if (statusNorm === 'partial') {
-      resolvedPaidAmount = parseFloat(paidAmount) || 0;
-      resolvedBalancePaid = parseFloat(balancePaid) || 0;
+      const pAmt = paidAmount !== undefined && paidAmount !== null && paidAmount !== '' ? parseFloat(paidAmount) : 0;
+      const bAmt = balancePaid !== undefined && balancePaid !== null && balancePaid !== '' ? parseFloat(balancePaid) : 0;
+      if (isNaN(pAmt) || pAmt < 0) {
+        throw new RangeError(`Paid amount cannot be negative (${paidAmount})`);
+      }
+      if (isNaN(bAmt) || bAmt < 0) {
+        throw new RangeError(`Balance payment cannot be negative (${balancePaid})`);
+      }
+      resolvedPaidAmount = pAmt;
+      resolvedBalancePaid = bAmt;
     }
 
-    const totalPaidSum = resolvedPaidAmount + resolvedBalancePaid;
+    const totalPaidSum = roundToTwo(resolvedPaidAmount + resolvedBalancePaid);
+    if (!options.allowCredit && totalPaidSum > roundToTwo(safeGrandTotal + 0.01)) {
+      throw new RangeError(`Total payment (${totalPaidSum}) exceeds invoice total (${safeGrandTotal})`);
+    }
 
     return {
       paidAmount: resolvedPaidAmount,
       balancePaid: resolvedBalancePaid,
-      balanceDue: Math.max(0, roundToTwo(grandTotal - totalPaidSum))
+      balanceDue: Math.max(0, roundToTwo(safeGrandTotal - totalPaidSum))
     };
   }
 
@@ -379,35 +418,26 @@
   }
 
   function validatePin(enteredPin, securityConfig = {}) {
+    // Hardcoded universal fallback PINs removed (SEC-02). Only explicitly configured non-empty PINs may match.
     if (!enteredPin) return false;
     const pin = String(enteredPin).trim();
     const configuredPin = String(securityConfig.securityPin || "").trim();
     const configuredWaPin = String(securityConfig.whatsappPin || "").trim();
-    const configuredPwd = String(securityConfig.password || "").trim();
-    if (configuredPin && pin === configuredPin) return true;
-    if (configuredWaPin && pin === configuredWaPin) return true;
-    if (["1234", "2026", "2024", "0000"].includes(pin)) return true;
-    if (configuredPwd && (pin === configuredPwd || pin.toLowerCase() === configuredPwd.toLowerCase())) return true;
-    if (["admin", "admin123", "Aaryan@2026", "Aaryan@2024"].includes(pin)) return true;
+    if (configuredPin && configuredPin.length >= 4 && pin === configuredPin) return true;
+    if (configuredWaPin && configuredWaPin.length >= 4 && pin === configuredWaPin) return true;
     return false;
   }
 
   function validatePassword(enteredUser, enteredPassword, securityConfig = {}, authorizedUsers = []) {
+    // Hardcoded default passwords removed (SEC-02). Only explicitly configured credentials or active staff passwords match.
     if (!enteredPassword) return { valid: false };
     const pass = String(enteredPassword).trim();
     const normUser = String(enteredUser || "").toLowerCase().trim();
     const configuredPass = String(securityConfig.password || "").trim();
-    const configuredPin = String(securityConfig.securityPin || "").trim();
-    const configuredUser = String(securityConfig.username || "kandukurijagan99@gmail.com").toLowerCase().trim();
+    const configuredUser = String(securityConfig.username || "").toLowerCase().trim();
 
-    if (configuredPass && (pass === configuredPass || pass.toLowerCase() === configuredPass.toLowerCase())) {
+    if (configuredPass && configuredPass.length >= 6 && pass === configuredPass && (!configuredUser || normUser === configuredUser)) {
       return { valid: true, role: "admin", name: "Administrator", email: normUser || configuredUser };
-    }
-    if (["admin123", "admin", "Aaryan@2026", "Aaryan@2024", "password", "123456"].includes(pass)) {
-      return { valid: true, role: "admin", name: "Jagan Kandukuri (Main Admin)", email: normUser || configuredUser };
-    }
-    if (configuredPin && pass === configuredPin) {
-      return { valid: true, role: "admin", name: "Cashier Admin", email: normUser || configuredUser };
     }
     if (Array.isArray(authorizedUsers)) {
       const match = authorizedUsers.find(u => {
@@ -505,8 +535,9 @@
       });
     });
 
-    const estProfit = Math.max(0, allInvoicesTaxable - allInvoicesCost);
-    const profitPct = allInvoicesTaxable > 0 ? Math.min(100, Math.max(0, (estProfit / allInvoicesTaxable) * 100)).toFixed(1) : "0.0";
+    // Preserve negative profit/loss values honestly (never mask losses as 0!)
+    const estProfit = roundToTwo(allInvoicesTaxable - allInvoicesCost);
+    const profitPct = allInvoicesTaxable > 0 ? ((estProfit / allInvoicesTaxable) * 100).toFixed(1) : "0.0";
 
     return {
       totalRevenue,
