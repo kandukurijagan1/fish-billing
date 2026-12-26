@@ -14557,10 +14557,14 @@ body.demo-mode-active .demo-billing-message-card {
   }
 
   #view-products tbody td::before {
+    position: static !important;
+    transform: none !important;
+    width: auto !important;
     flex-shrink: 0 !important;
     text-align: left !important;
     font-weight: 700 !important;
     color: #64748b !important;
+    margin-right: 12px !important;
   }
 
   #view-products tbody td:last-child {
