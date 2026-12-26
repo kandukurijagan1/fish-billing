@@ -81,6 +81,8 @@ create index if not exists idx_customers_active_name on public.customers (name) 
 
 -- Ensure optional columns referenced by the adapter exist idempotently
 alter table public.products add column if not exists barcode text default '';
+alter table public.products add column if not exists cost_price numeric default 0;
+alter table public.products add column if not exists gst_rate numeric default 0;
 alter table public.customers add column if not exists company text default '';
 alter table public.customers add column if not exists customer_type text default 'receiver';
 alter table public.customers add column if not exists city text default '';

@@ -2514,6 +2514,8 @@ function fetchSupabaseBackupSnapshot() {
       price: Number(r.price || 0),
       stock: Number(r.stock || 0),
       totalValue: Number(r.total_value || 0),
+      costPrice: Number(r.cost_price || 0),
+      gstRate: Number(r.gst_rate || 0),
       status: r.status || "In Stock",
       barcode: r.barcode || ""
     };

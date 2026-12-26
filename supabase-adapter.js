@@ -427,6 +427,42 @@
       ]);
       return { invoicesRes, productsRes, customersRes, settingsRes };
     },
+    _invoiceToRow(safeInv, updatedAt) {
+      const raw = (safeInv && safeInv.details && typeof safeInv.details === 'object') ? safeInv.details : (safeInv || {});
+      const totals = (raw && raw.totals && typeof raw.totals === 'object') ? raw.totals : (safeInv.totals || {});
+      const buyer = (raw && raw.buyer && typeof raw.buyer === 'object') ? raw.buyer : (safeInv.buyer || {});
+      const gTot = Number(safeInv.grandTotal !== undefined ? safeInv.grandTotal : (safeInv.grand_total !== undefined ? safeInv.grand_total : (safeInv.total !== undefined ? safeInv.total : (raw.grandTotal || raw.total || totals.grandTotal || 0))));
+      const paid = Number(safeInv.paidAmount !== undefined ? safeInv.paidAmount : (safeInv.paid_amount !== undefined ? safeInv.paid_amount : (raw.paidAmount || 0)));
+      const bal = Number(safeInv.balanceDue !== undefined ? safeInv.balanceDue : (safeInv.balance_due !== undefined ? safeInv.balance_due : (raw.balanceDue !== undefined ? raw.balanceDue : Math.max(0, gTot - paid))));
+      const items = (Array.isArray(safeInv.items) && safeInv.items.length > 0) ? safeInv.items : (Array.isArray(raw.items) ? raw.items : []);
+      return {
+        id: String(safeInv.id || safeInv.invoiceNo),
+        invoice_no: String(safeInv.invoiceNo || safeInv.invoice_no || raw.invoiceNo || safeInv.id),
+        date: String(safeInv.date || safeInv.invoiceDate || raw.date || raw.invoiceDate || ""),
+        customer_name: String(safeInv.customerName || safeInv.customer_name || buyer.name || raw.customerName || ""),
+        phone: String(safeInv.customerPhone || safeInv.phone || buyer.phone || raw.customerPhone || ""),
+        items: items,
+        subtotal: Number(safeInv.subtotal !== undefined ? safeInv.subtotal : (safeInv.subTotal !== undefined ? safeInv.subTotal : (raw.subtotal !== undefined ? raw.subtotal : (totals.taxable || gTot)))),
+        tax: Number(safeInv.tax !== undefined ? safeInv.tax : (raw.tax || totals.totalTax || 0)),
+        cgst: Number(safeInv.cgst !== undefined ? safeInv.cgst : (raw.cgst !== undefined ? raw.cgst : (totals.cgst || 0))),
+        sgst: Number(safeInv.sgst !== undefined ? safeInv.sgst : (raw.sgst !== undefined ? raw.sgst : (totals.sgst || 0))),
+        igst: Number(safeInv.igst !== undefined ? safeInv.igst : (raw.igst !== undefined ? raw.igst : (totals.igst || 0))),
+        discount: Number(safeInv.discount !== undefined ? safeInv.discount : (raw.discount || totals.discount || 0)),
+        round_off: Number(safeInv.roundOff !== undefined ? safeInv.roundOff : (safeInv.round_off !== undefined ? safeInv.round_off : (raw.roundOff !== undefined ? raw.roundOff : (totals.roundOff || 0)))),
+        grand_total: gTot,
+        paid_amount: paid,
+        balance_due: bal,
+        payment_status: String(safeInv.paymentStatus || safeInv.status || raw.paymentStatus || (bal <= 0.01 ? "Paid" : (paid > 0 ? "Partial" : "Unpaid"))),
+        payment_mode: String(safeInv.paymentMode || raw.paymentMode || "UPI / QR"),
+        vehicle_no: String(safeInv.vehicleNo || raw.vehicleNo || ""),
+        transport_name: String(safeInv.transportName || raw.transportName || ""),
+        destination: String(safeInv.destination || raw.destination || ""),
+        raw_data: safeInv,
+        is_deleted: Boolean(safeInv.isDeleted || safeInv._deleted),
+        updated_at: updatedAt
+      };
+    },
+
     async upsertInvoice(inv) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
@@ -434,32 +470,7 @@
 
       const safeInv = sanitizePayload(inv);
       const meta = makeWriteMeta();
-      const row = {
-        id: String(safeInv.id),
-        invoice_no: String(safeInv.invoiceNo || safeInv.invoice_no || safeInv.id),
-        date: String(safeInv.date || safeInv.invoiceDate || ""),
-        customer_name: String(safeInv.customerName || safeInv.customer_name || ""),
-        phone: String(safeInv.customerPhone || safeInv.phone || ""),
-        items: Array.isArray(safeInv.items) ? safeInv.items : [],
-        subtotal: Number(safeInv.subtotal || safeInv.subTotal || 0),
-        tax: Number(safeInv.tax || 0),
-        cgst: Number(safeInv.cgst || 0),
-        sgst: Number(safeInv.sgst || 0),
-        igst: Number(safeInv.igst || 0),
-        discount: Number(safeInv.discount || 0),
-        round_off: Number(safeInv.roundOff || safeInv.round_off || 0),
-        grand_total: Number(safeInv.grandTotal || safeInv.grand_total || safeInv.total || 0),
-        paid_amount: Number(safeInv.paidAmount || safeInv.paid_amount || 0),
-        balance_due: Number(safeInv.balanceDue || safeInv.balance_due || 0),
-        payment_status: String(safeInv.paymentStatus || safeInv.status || "PAID"),
-        payment_mode: String(safeInv.paymentMode || "UPI / QR"),
-        vehicle_no: String(safeInv.vehicleNo || ""),
-        transport_name: String(safeInv.transportName || ""),
-        destination: String(safeInv.destination || ""),
-        raw_data: safeInv,
-        is_deleted: Boolean(safeInv.isDeleted || safeInv._deleted),
-        updated_at: meta.updatedAt
-      };
+      const row = this._invoiceToRow(safeInv, meta.updatedAt);
 
       // Optimistic low-latency broadcast (~30-100ms across devices)
       this.broadcastMutation({
@@ -488,43 +499,8 @@
       if (!sb || !Array.isArray(invoices) || invoices.length === 0) return { ok: false };
 
       const safeInvoices = sanitizePayload(invoices);
-      const rows = safeInvoices.map(inv => {
-        const raw = inv.details || inv;
-        const gTot = Number(inv.total !== undefined ? inv.total : (inv.grandTotal !== undefined ? inv.grandTotal : (raw.total || raw.grandTotal || 0)));
-        const paid = Number(inv.paidAmount !== undefined ? inv.paidAmount : (raw.paidAmount || 0));
-        const bal = Number(inv.balanceDue !== undefined ? inv.balanceDue : (raw.balanceDue !== undefined ? raw.balanceDue : Math.max(0, gTot - paid)));
-        const items = Array.isArray(inv.items) && inv.items.length > 0 ? inv.items : (Array.isArray(raw.items) ? raw.items : []);
-        const invDate = String(inv.date || inv.invoiceDate || raw.date || raw.invoiceDate || "");
-        const custName = String(inv.customerName || (raw.buyer && raw.buyer.name) || raw.customerName || "");
-        const phone = String(inv.customerPhone || inv.phone || (raw.buyer && raw.buyer.phone) || "");
-
-        return {
-          id: String(inv.id || inv.invoiceNo),
-          invoice_no: String(inv.invoiceNo || raw.invoiceNo || inv.id),
-          date: invDate,
-          customer_name: custName,
-          phone: phone,
-          items: items,
-          subtotal: Number(inv.subtotal !== undefined ? inv.subtotal : (raw.subtotal !== undefined ? raw.subtotal : gTot)),
-          tax: Number(inv.tax || raw.tax || 0),
-          cgst: Number(inv.cgst || (raw.totals && raw.totals.cgst) || 0),
-          sgst: Number(inv.sgst || (raw.totals && raw.totals.sgst) || 0),
-          igst: Number(inv.igst || (raw.totals && raw.totals.igst) || 0),
-          discount: Number(inv.discount || raw.discount || 0),
-          round_off: Number(inv.roundOff || (raw.totals && raw.totals.roundOff) || 0),
-          grand_total: gTot,
-          paid_amount: paid,
-          balance_due: bal,
-          payment_status: String(inv.paymentStatus || raw.paymentStatus || (bal <= 0.01 ? "PAID" : (paid > 0 ? "PARTIAL" : "CREDIT"))),
-          payment_mode: String(inv.paymentMode || raw.paymentMode || "UPI / QR"),
-          vehicle_no: String(inv.vehicleNo || raw.vehicleNo || ""),
-          transport_name: String(inv.transportName || raw.transportName || ""),
-          destination: String(inv.destination || raw.destination || ""),
-          raw_data: inv,
-          is_deleted: Boolean(inv.isDeleted || inv._deleted),
-          updated_at: new Date().toISOString()
-        };
-      });
+      const nowIso = new Date().toISOString();
+      const rows = safeInvoices.map(inv => this._invoiceToRow(inv, nowIso));
 
       const batchErr = await runBatchesInParallel(rows, 100, 3, async (chunk) => {
         const { error } = await sb.from("invoices").upsert(chunk, { onConflict: "id" });
@@ -541,20 +517,37 @@
 
     rowToInvoice(row) {
       if (!row) return null;
-      const raw = row.raw_data || {};
-      const { details: _nestedDetails, ...rawFlat } = raw;
+      const raw = (row.raw_data && typeof row.raw_data === 'object') ? row.raw_data : {};
+      // Preserve fields from raw.details (buyer, consignee, totals, isEstimate, qrToken, etc.) WITHOUT recursive details nesting!
+      const { details: rawDetails, ...rawTop } = raw;
+      const nestedClean = (rawDetails && typeof rawDetails === 'object') ? { ...rawDetails } : {};
+      delete nestedClean.details;
+      const rawFlat = { ...nestedClean, ...rawTop };
       const grandTot = Number(row.grand_total !== undefined && row.grand_total !== null ? row.grand_total : (rawFlat.grandTotal || rawFlat.total || 0));
       const paidAmt = Number(row.paid_amount !== undefined && row.paid_amount !== null ? row.paid_amount : (rawFlat.paidAmount || 0));
       const balDue = Number(row.balance_due !== undefined && row.balance_due !== null ? row.balance_due : (rawFlat.balanceDue !== undefined ? rawFlat.balanceDue : Math.max(0, grandTot - paidAmt)));
       const hist = Array.isArray(rawFlat.paymentHistory) ? rawFlat.paymentHistory : [];
-      return {
+      const invDate = row.date || rawFlat.invoiceDate || rawFlat.date || "";
+      const items = (Array.isArray(row.items) && row.items.length > 0) ? row.items : (Array.isArray(rawFlat.items) ? rawFlat.items : []);
+      const merged = {
         ...rawFlat,
         id: row.id,
         invoiceNo: row.invoice_no,
-        date: row.date,
-        customerName: row.customer_name,
-        customerPhone: row.phone,
-        items: row.items,
+        date: invDate,
+        invoiceDate: rawFlat.invoiceDate || invDate,
+        customerName: row.customer_name || rawFlat.customerName || "",
+        customerPhone: row.phone || rawFlat.customerPhone || "",
+        items: items,
+        subtotal: Number(row.subtotal !== undefined && row.subtotal !== null ? row.subtotal : (rawFlat.subtotal || grandTot)),
+        tax: Number(row.tax !== undefined && row.tax !== null ? row.tax : (rawFlat.tax || 0)),
+        cgst: Number(row.cgst !== undefined && row.cgst !== null ? row.cgst : (rawFlat.cgst || 0)),
+        sgst: Number(row.sgst !== undefined && row.sgst !== null ? row.sgst : (rawFlat.sgst || 0)),
+        igst: Number(row.igst !== undefined && row.igst !== null ? row.igst : (rawFlat.igst || 0)),
+        discount: Number(row.discount !== undefined && row.discount !== null ? row.discount : (rawFlat.discount || 0)),
+        roundOff: Number(row.round_off !== undefined && row.round_off !== null ? row.round_off : (rawFlat.roundOff || 0)),
+        vehicleNo: row.vehicle_no || rawFlat.vehicleNo || "",
+        transportName: row.transport_name || rawFlat.transportName || "",
+        destination: row.destination || rawFlat.destination || "",
         total: grandTot,
         grandTotal: grandTot,
         paidAmount: paidAmt,
@@ -562,19 +555,11 @@
         paymentStatus: row.payment_status || (balDue <= 0.01 ? "Paid" : (paidAmt > 0 ? "Partial" : "Unpaid")),
         paymentMode: row.payment_mode || "Cash",
         paymentHistory: hist,
-        details: {
-          ...rawFlat,
-          id: row.id,
-          invoiceNo: row.invoice_no,
-          date: row.date,
-          total: grandTot,
-          grandTotal: grandTot,
-          paidAmount: paidAmt,
-          balanceDue: balDue,
-          paymentStatus: row.payment_status || (balDue <= 0.01 ? "Paid" : (paidAmt > 0 ? "Partial" : "Unpaid")),
-          paymentMode: row.payment_mode || "Cash",
-          paymentHistory: hist
-        }
+        updatedAt: row.updated_at || rawFlat.updatedAt || ""
+      };
+      return {
+        ...merged,
+        details: { ...merged }
       };
     },
 
@@ -587,6 +572,8 @@
         packSize: row.pack_size || "",
         unit: row.unit || "NOS",
         rate: Number(row.rate) || 0,
+        costPrice: Number(row.cost_price) || 0,
+        gstRate: Number(row.gst_rate) || 0,
         discount: Number(row.discount) || 0,
         price: Number(row.price) || 0,
         stock: Number(row.stock) || 0,
@@ -715,6 +702,32 @@
       }
     },
 
+    _productToRow(sp, updatedAt, includeExtended = true) {
+      const priceVal = Number(sp.price !== undefined ? sp.price : (sp.rate || 0));
+      const base = {
+        id: String(sp.id),
+        description: String(sp.description || ""),
+        hsn: String(sp.hsn || ""),
+        pack_size: String(sp.packSize || sp.pack_size || ""),
+        unit: String(sp.unit || "NOS"),
+        rate: Number(sp.rate || 0),
+        discount: Number(sp.discount || 0),
+        price: priceVal,
+        stock: Number(sp.stock || 0),
+        total_value: Number(sp.totalValue !== undefined ? sp.totalValue : ((sp.stock || 0) * priceVal)),
+        status: String(sp.status || "In Stock"),
+        barcode: String(sp.barcode || ""),
+        is_deleted: Boolean(sp.isDeleted || sp._deleted),
+        updated_at: updatedAt
+      };
+      if (!includeExtended) return base;
+      return {
+        ...base,
+        cost_price: Number(sp.costPrice !== undefined ? sp.costPrice : (sp.cost_price || 0)),
+        gst_rate: Number(sp.gstRate !== undefined ? sp.gstRate : (sp.gst_rate || 0))
+      };
+    },
+
     // --- PRODUCTS ---
     async upsertProduct(p) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
@@ -723,22 +736,7 @@
 
       const sp = sanitizePayload(p);
       const meta = makeWriteMeta();
-      const row = {
-        id: String(sp.id),
-        description: String(sp.description || ""),
-        hsn: String(sp.hsn || ""),
-        pack_size: String(sp.packSize || sp.pack_size || ""),
-        unit: String(sp.unit || "NOS"),
-        rate: Number(sp.rate || 0),
-        discount: Number(sp.discount || 0),
-        price: Number(sp.price !== undefined ? sp.price : (sp.rate || 0)),
-        stock: Number(sp.stock || 0),
-        total_value: Number(sp.totalValue !== undefined ? sp.totalValue : ((sp.stock || 0) * (sp.price !== undefined ? sp.price : (sp.rate || 0)))),
-        status: String(sp.status || "In Stock"),
-        barcode: String(sp.barcode || ""),
-        is_deleted: Boolean(sp.isDeleted || sp._deleted),
-        updated_at: meta.updatedAt
-      };
+      const row = this._productToRow(sp, meta.updatedAt, true);
 
       // Optimistic low-latency broadcast (~30-100ms across devices, e.g. stock 20 -> 21)
       this.broadcastMutation({
@@ -751,12 +749,15 @@
 
       return enqueueWrite(`product:${row.id}`, async () => {
         if (!checkRateLimit()) return { ok: false, throttled: true };
-        const { data, error } = await sb.from("products").upsert(row, { onConflict: "id" });
-        if (error) {
-          console.error("[Supabase] Upsert product failed:", error);
-          return { ok: false, error };
+        let res = await sb.from("products").upsert(row, { onConflict: "id" });
+        if (res.error && this._isMissingColumnErr(res.error)) {
+          res = await sb.from("products").upsert(this._productToRow(sp, meta.updatedAt, false), { onConflict: "id" });
         }
-        return { ok: true, data, updatedAt: meta.updatedAt };
+        if (res.error) {
+          console.error("[Supabase] Upsert product failed:", res.error);
+          return { ok: false, error: res.error };
+        }
+        return { ok: true, data: res.data, updatedAt: meta.updatedAt };
       });
     },
 
@@ -767,24 +768,15 @@
       if (!sb || !Array.isArray(products) || products.length === 0) return { ok: false };
       const safeProducts = sanitizePayload(products);
       const nowIso = new Date().toISOString();
-      const rows = safeProducts.map(p => ({
-        id: String(p.id),
-        description: String(p.description || ""),
-        hsn: String(p.hsn || ""),
-        pack_size: String(p.packSize || p.pack_size || ""),
-        unit: String(p.unit || "NOS"),
-        rate: Number(p.rate || 0),
-        discount: Number(p.discount || 0),
-        price: Number(p.price !== undefined ? p.price : (p.rate || 0)),
-        stock: Number(p.stock || 0),
-        total_value: Number(p.totalValue !== undefined ? p.totalValue : ((p.stock || 0) * (p.price !== undefined ? p.price : (p.rate || 0)))),
-        status: String(p.status || "In Stock"),
-        barcode: String(p.barcode || ""),
-        is_deleted: Boolean(p.isDeleted || p._deleted),
-        updated_at: nowIso
-      }));
-      const batchErr = await runBatchesInParallel(rows, 100, 3, async (chunk) => {
-        const { error } = await sb.from("products").upsert(chunk, { onConflict: "id" });
+      let useExtended = true;
+      const batchErr = await runBatchesInParallel(safeProducts, 100, 3, async (chunk) => {
+        let rows = chunk.map(p => this._productToRow(p, nowIso, useExtended));
+        let { error } = await sb.from("products").upsert(rows, { onConflict: "id" });
+        if (error && useExtended && this._isMissingColumnErr(error)) {
+          useExtended = false;
+          rows = chunk.map(p => this._productToRow(p, nowIso, false));
+          ({ error } = await sb.from("products").upsert(rows, { onConflict: "id" }));
+        }
         if (error) {
           console.error("[Supabase] saveAllProducts error:", error);
           return error;
@@ -792,8 +784,8 @@
         return null;
       });
       if (batchErr) return { ok: false, error: batchErr };
-      this.broadcastMutation({ table: "products", eventType: "BULK_SYNC", count: rows.length, ...makeWriteMeta() });
-      return { ok: true, count: rows.length };
+      this.broadcastMutation({ table: "products", eventType: "BULK_SYNC", count: safeProducts.length, ...makeWriteMeta() });
+      return { ok: true, count: safeProducts.length };
     },
 
     async bulkUpsertProducts(products) {

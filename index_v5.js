@@ -4907,6 +4907,10 @@ window._handleSupabaseRealtimeEvent = function(event) {
         if (typeof window.renderUserManagerTable === 'function') {
           window.renderUserManagerTable();
         }
+        // Also refresh company/bank/terms/telegram/backup form fields on live global_settings sync
+        if (typeof loadSettingsForm === 'function' && activeTab === 'view-settings' && !isTyping) {
+          loadSettingsForm();
+        }
       }
     }
 
@@ -7033,10 +7037,8 @@ window.loadAllDatabases = function loadAllDatabases() {
       globalSettings.telegram.botUsername = "fishbilling_bot_bot";
       tgUpdated = true;
     }
-    if (!globalSettings.telegram.chatId || !globalSettings.telegram.chatId.includes("7906132548")) {
-      globalSettings.telegram.chatId = globalSettings.telegram.chatId && globalSettings.telegram.chatId.trim()
-        ? (globalSettings.telegram.chatId + ", 7906132548")
-        : "6877857251, 7906132548";
+    if (globalSettings.telegram.chatId === undefined || globalSettings.telegram.chatId === null) {
+      globalSettings.telegram.chatId = "";
       tgUpdated = true;
     }
     if (tgUpdated) {
@@ -7053,23 +7055,23 @@ window.loadAllDatabases = function loadAllDatabases() {
     globalSettings.bank = {};
   }
 
-  if (globalSettings.company && (!globalSettings.company.address || globalSettings.company.address.includes("Paruchurivari") || globalSettings.company.address.includes("10-14-15/3"))) {
+  // Only seed default company/bank values when EMPTY — NEVER overwrite user edits stored in Supabase!
+  if (globalSettings.company && !globalSettings.company.address) {
     globalSettings.company.address = "Door No: 10-13-94/42A REVENUE WARD 7\nAP HOUSING BOARD COLONY, REPALLE Village,\nREPALLE Mandal, Bapatla District, Pincode 522265";
   }
   if (globalSettings.company) {
-    globalSettings.company.phones = "+91 74166 05652";
-    globalSettings.company.website = "www.aaryan-aqua.com";
+    if (!globalSettings.company.phones) globalSettings.company.phones = "+91 74166 05652";
+    if (!globalSettings.company.website) globalSettings.company.website = "www.aaryan-aqua.com";
   }
 
-  // Enforce new bank details for live update
   if (!globalSettings.bank) {
     globalSettings.bank = {};
   }
-  globalSettings.bank.name = "State Bank of India";
-  globalSettings.bank.accountName = "Aaryan aqua Needs";
-  globalSettings.bank.accountNo = "45413424177";
-  globalSettings.bank.ifsc = "SBIN0000911";
-  globalSettings.bank.branch = "Repalle";
+  if (!globalSettings.bank.name) globalSettings.bank.name = "State Bank of India";
+  if (!globalSettings.bank.accountName) globalSettings.bank.accountName = "Aaryan aqua Needs";
+  if (!globalSettings.bank.accountNo) globalSettings.bank.accountNo = "45413424177";
+  if (!globalSettings.bank.ifsc) globalSettings.bank.ifsc = "SBIN0000911";
+  if (!globalSettings.bank.branch) globalSettings.bank.branch = "Repalle";
 
   if (!globalSettings.security) {
     globalSettings.security = {};
@@ -22585,11 +22587,13 @@ window.applyRolePermissions = function(role) {
         </div>
       `;
     } else {
-      const roleIcon = isSuperAdmin ? "fa-crown" : (isAdmin ? "fa-shield-halved" : "fa-briefcase");
-      const roleLabel = isSuperAdmin ? "Main Admin" : (isAdmin ? "Full Access Client" : "Staff");
+      const isCustomerRole = (currentRole === 'customer');
+      const roleIcon = isSuperAdmin ? "fa-crown" : (isAdmin ? "fa-shield-halved" : (isCustomerRole ? "fa-user" : "fa-briefcase"));
+      const roleLabel = isSuperAdmin ? "Main Admin" : (isAdmin ? "Full Access Client" : (isCustomerRole ? "Customer" : "Staff"));
       const badgeBg = isSuperAdmin ? "background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.35); color: #f59e0b;"
         : (isAdmin ? "background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.35); color: #38bdf8;"
-        : "background: rgba(168, 85, 247, 0.15); border: 1px solid rgba(168, 85, 247, 0.35); color: #a855f7;");
+        : (isCustomerRole ? "background: rgba(148, 163, 184, 0.18); border: 1px solid rgba(148, 163, 184, 0.4); color: #475569;"
+        : "background: rgba(168, 85, 247, 0.15); border: 1px solid rgba(168, 85, 247, 0.35); color: #a855f7;"));
 
       badgeSlot.innerHTML = `
         <div style="${badgeBg} padding: 4px 10px; border-radius: 20px; font-size: 11.5px; font-weight: 700; display: inline-flex; align-items: center; gap: 6px; cursor: ${isSuperAdmin ? 'pointer' : 'default'};" ${isSuperAdmin ? 'onclick="window.switchTab(\'settings\'); document.getElementById(\'user-management-panel\')?.scrollIntoView({behavior:\'smooth\'});" title="Main Admin - Click to Manage Users"' : ''}>
@@ -25350,6 +25354,7 @@ window.restoreStoreSnapshot = function(snapshotId) {
       if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
       if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
       if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
+      if (globalSettings && typeof globalSettings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
     }
 
     if (typeof renderAllDashboardStats === 'function') renderAllDashboardStats();
@@ -25922,6 +25927,7 @@ window.importDataBackupJSON = function(event) {
             if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
             if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
             if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
+            if (importedSettings && typeof importedSettings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
           } catch(err) {
             console.warn("[Restore] Supabase sync notice:", err);
           }
@@ -27414,6 +27420,7 @@ window.executeEnterpriseImportAction = async function() {
         if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
         if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
         if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
+        if (bundle.settings && typeof bundle.settings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
       } catch(err) {
         console.warn("[Enterprise Import] Supabase sync note:", err);
       }
@@ -27513,6 +27520,7 @@ window.rollbackPreImportSnapshot = function() {
         if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
         if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
         if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
+        if (snap.settings && typeof snap.settings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
       } catch(err) {}
     }
 
