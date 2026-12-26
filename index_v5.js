@@ -13459,6 +13459,37 @@ let lastSavedInvoiceRecord = null;
 let invoiceModalAutoTimer = null;
 let invoiceModalAutoRemaining = 3;
 
+window.openQuickRecordPayment = function() {
+  if (typeof switchTab === "function") switchTab("history");
+  setTimeout(() => {
+    const statusSel = document.getElementById("history-filter-status") || document.getElementById("history-status-filter");
+    if (statusSel) {
+      const pendingOpt = Array.from(statusSel.options || []).find(o => /unpaid|partial|pending/i.test(o.value) || /unpaid|partial|pending/i.test(o.text));
+      if (pendingOpt) {
+        statusSel.value = pendingOpt.value;
+        statusSel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+    if (typeof loadInvoicesHistoryTable === "function") loadInvoicesHistoryTable();
+    const searchEl = document.getElementById("history-search");
+    if (searchEl) searchEl.focus();
+  }, 60);
+};
+
+window.updateInvoiceSuccessSyncStatus = function(status) {
+  const syncEl = document.getElementById("modal-success-sync-status");
+  if (!syncEl) return;
+  if (status === "confirmed") {
+    syncEl.textContent = "Saved & synced to cloud";
+  } else if (status === "offline" || status === "queued") {
+    syncEl.textContent = "Saved on this device — pending cloud sync";
+  } else if (status === "failed") {
+    syncEl.textContent = "Sync failed — please retry when online";
+  } else {
+    syncEl.textContent = "Saved locally — pending cloud confirmation";
+  }
+};
+
 window.openInvoiceSuccessModal = function(invoiceRecord) {
   lastSavedInvoiceRecord = invoiceRecord;
   const modal = document.getElementById("invoice-saved-success-modal");
