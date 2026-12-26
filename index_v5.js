@@ -1886,7 +1886,7 @@ elements.sumIgstRow = elements.sumIgst ? elements.sumIgst.closest('.summary-row'
 window.lastSyncETag = null;
 window.lastSyncTimestamp = parseInt(localStorage.getItem("aaryan_last_sync_time") || "0", 10);
 
-const GOOGLE_SCRIPT_URL = window.GOOGLE_SCRIPT_URL || "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
+const GOOGLE_SCRIPT_URL = window.GOOGLE_SCRIPT_URL || "https://script.google.com/macros/s/AKfycbzig8SQLeTNFHBP3agHpjYvr8azvERm8bwJHqK84p28rDw3MDyHDpd90RLh5kqVv1phbQ/exec";
 const API_SECRET_TOKEN = (typeof window.API_SECRET_TOKEN !== "undefined" && window.API_SECRET_TOKEN)
   ? String(window.API_SECRET_TOKEN).trim()
   : (typeof localStorage !== "undefined" ? (localStorage.getItem("aaryan_api_secret_token") || "") : "");
@@ -5921,7 +5921,7 @@ window.submitClientServiceInquiry = async function(e) {
 
     const targetUrl = typeof GOOGLE_SCRIPT_URL !== "undefined"
       ? GOOGLE_SCRIPT_URL
-      : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
+      : "https://script.google.com/macros/s/AKfycbzig8SQLeTNFHBP3agHpjYvr8azvERm8bwJHqK84p28rDw3MDyHDpd90RLh5kqVv1phbQ/exec";
 
     const res = await fetch(targetUrl, {
       method: "POST",
@@ -25449,7 +25449,7 @@ window.shareStoreBackupFiles = async function(options = {}) {
   const allRecipients = typeof window.getConfiguredBackupRecipients === 'function'
     ? window.getConfiguredBackupRecipients()
     : { adminEmail: (document.getElementById('backup-target-email')?.value || "kandukurijagan99@gmail.com").trim(), clientEmail: (document.getElementById('backup-client-email')?.value || "").trim(), recipients: [(document.getElementById('backup-target-email')?.value || "kandukurijagan99@gmail.com").trim()] };
-  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
+  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycbzig8SQLeTNFHBP3agHpjYvr8azvERm8bwJHqK84p28rDw3MDyHDpd90RLh5kqVv1phbQ/exec";
   const isNetlify = typeof window !== 'undefined' && window.location && window.location.hostname.includes('netlify.app');
   const targetEndpoints = isNetlify ? ["/api/gas-backup", scriptUrl] : [scriptUrl];
 
@@ -25612,7 +25612,7 @@ window.sendDataBackupToEmail = async function(options = {}) {
   }
 
   // 3. Dispatch to Google Apps Script (tries Netlify proxy first, then readable CORS POST to GAS)
-  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
+  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycbzig8SQLeTNFHBP3agHpjYvr8azvERm8bwJHqK84p28rDw3MDyHDpd90RLh5kqVv1phbQ/exec";
   const isNetlify = typeof window !== 'undefined' && window.location && window.location.hostname.includes('netlify.app');
   const targetEndpoints = isNetlify
     ? ["/api/gas-backup", scriptUrl]
@@ -25723,7 +25723,7 @@ window.saveBackupScheduleSettings = async function() {
 
   try {
     let cloudOk = false;
-    const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
+    const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycbzig8SQLeTNFHBP3agHpjYvr8azvERm8bwJHqK84p28rDw3MDyHDpd90RLh5kqVv1phbQ/exec";
     const isNetlify = typeof window !== 'undefined' && window.location && window.location.hostname.includes('netlify.app');
     const targetEndpoints = isNetlify ? ["/api/gas-backup", scriptUrl] : [scriptUrl];
     const supabaseToken = await window.getSupabaseBackupAccessToken();

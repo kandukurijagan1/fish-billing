@@ -8,7 +8,7 @@
   "rewrites": [
     {
       "source": "/api/gas-backup",
-      "destination": "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec"
+      "destination": "https://script.google.com/macros/s/AKfycbzig8SQLeTNFHBP3agHpjYvr8azvERm8bwJHqK84p28rDw3MDyHDpd90RLh5kqVv1phbQ/exec"
     }
   ],
   "headers": [
