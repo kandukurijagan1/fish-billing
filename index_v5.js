@@ -13326,6 +13326,13 @@ window.saveCurrentInvoiceRecord = async function(actionType = 'save_only', btnEl
     const savedDetailsSnapshot = JSON.parse(JSON.stringify(invoiceRecord.details || invoiceRecord));
     const savedRecordSnapshot = JSON.parse(JSON.stringify(invoiceRecord));
 
+    // Automatically pre-upload invoice PDF to Google Drive in the background so WhatsApp shares include the Drive link INSTANTLY!
+    if (!savedRecordSnapshot.pdfUrl && typeof generateInvoicePdfBlob === 'function') {
+      setTimeout(() => {
+        generateInvoicePdfBlob(savedRecordSnapshot).catch(() => {});
+      }, 200);
+    }
+
     // ★ INSTANT UNLOCK: Release button state and save lock immediately (< 20ms)!
     if (btnEl) {
       btnEl.innerHTML = origHtml;
