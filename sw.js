@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.78.0-outstanding-filter';
+const CACHE_NAME = 'aaryan-aqua-v5.79.0-dropdown-zindex';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
