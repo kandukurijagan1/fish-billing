@@ -512,77 +512,24 @@ try {
     if (!globalSettings.bank && snapDemo.bank) globalSettings.bank = snapDemo.bank;
     if (!globalSettings.upiId && snapDemo.upiId) globalSettings.upiId = snapDemo.upiId;
   } else {
-    const productsCleared = (typeof localStorage !== "undefined" && localStorage.getItem("products_cleared") === "true");
+    // Supabase PostgreSQL is the single source of truth — NEVER seed or resurrect hardcoded snapshot invoices/products/parties!
     const localProds = JSON.parse(localStorage.getItem("products") || "null");
-    const prodsSeeded = (typeof localStorage !== "undefined" && localStorage.getItem("products_seeded") === "true");
-    if (productsCleared) {
-      productsDb = [];
-    } else if (Array.isArray(localProds)) {
-      productsDb = localProds;
-    } else if (!prodsSeeded && snapLive && Array.isArray(snapLive.products) && snapLive.products.length > 0) {
-      productsDb = snapLive.products;
-      try { localStorage.setItem("products_seeded", "true"); } catch(e){}
-    } else {
-      productsDb = [];
-    }
-    
-    // Client-side self-healing: Backfill barcodes and stock from master snapshot
-    if (Array.isArray(productsDb) && snapLive && Array.isArray(snapLive.products)) {
-      let needsSaveEarly = false;
-      productsDb.forEach(p => {
-        if (!p) return;
-        const master = snapLive.products.find(m => m && (m.id === p.id || (m.description && p.description && m.description.trim().toLowerCase() === p.description.trim().toLowerCase())));
-        if (master) {
-          if (!p.barcode && master.barcode) {
-            p.barcode = master.barcode;
-            needsSaveEarly = true;
-          }
-          if (p.stock === undefined || p.stock === null || p.stock <= 0) {
-            p.stock = master.stock || 100;
-            p.status = master.status || "In Stock";
-            needsSaveEarly = true;
-          }
-        }
-      });
-      if (needsSaveEarly) {
-        try { localStorage.setItem("products", JSON.stringify(productsDb)); } catch(e) {}
-      }
-    }
-    
+    productsDb = Array.isArray(localProds) ? localProds : [];
+
     const localParties = JSON.parse(localStorage.getItem("parties") || "null");
-    const partiesSeeded = (typeof localStorage !== "undefined" && localStorage.getItem("parties_seeded") === "true");
-    if (Array.isArray(localParties)) {
-      partiesDb = localParties;
-    } else if (!partiesSeeded && snapLive && Array.isArray(snapLive.parties)) {
-      partiesDb = snapLive.parties;
-      try { localStorage.setItem("parties_seeded", "true"); } catch(e){}
-    } else {
-      partiesDb = [];
-    }
-    
+    partiesDb = Array.isArray(localParties) ? localParties : [];
+
     const localInvs = JSON.parse(localStorage.getItem("invoices") || "null");
-    const isHistoryCleared = (typeof localStorage !== "undefined" && (localStorage.getItem("database_history_cleared") === "true" || !!localStorage.getItem("database_history_cleared_at")));
-    const invoicesSeeded = (typeof localStorage !== "undefined" && localStorage.getItem("invoices_seeded") === "true");
-    if (isHistoryCleared) {
-      invoicesDb = [];
-    } else if (Array.isArray(localInvs)) {
-      invoicesDb = localInvs;
-    } else if (!invoicesSeeded && snapLive && Array.isArray(snapLive.invoices) && snapLive.invoices.length > 0) {
-      invoicesDb = snapLive.invoices;
-      try { localStorage.setItem("invoices_seeded", "true"); } catch(e){}
-    } else {
-      invoicesDb = [];
-    }
-    
+    invoicesDb = Array.isArray(localInvs) ? localInvs : [];
+
     const localSettings = JSON.parse(localStorage.getItem("settings") || "null");
     globalSettings = (localSettings && typeof localSettings === 'object' && Object.keys(localSettings).length > 0) ? localSettings : (snapLive.settings || {});
   }
 } catch(e) {
-  const snap = (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && INITIAL_BOOTSTRAP_SNAPSHOT) ? INITIAL_BOOTSTRAP_SNAPSHOT : {};
-  productsDb = snap.products || [];
-  partiesDb = snap.parties || [];
-  invoicesDb = snap.invoices || [];
-  globalSettings = snap.settings || {};
+  productsDb = [];
+  partiesDb = [];
+  invoicesDb = [];
+  globalSettings = {};
 }
 window.productsDb = productsDb;
 window.partiesDb = partiesDb;
@@ -6859,68 +6806,30 @@ window.seedDatabasesIfEmpty = function seedDatabasesIfEmpty() {
     window.globalSettings = globalSettings;
   }
 
-  // 2. Seed Products if empty (First boot only, never if cleared)
+  // 2. Products — never re-seed hardcoded snapshot products in live mode
   try {
-    const productsCleared = (typeof localStorage !== "undefined" && localStorage.getItem("products_cleared") === "true");
-    const productsSeeded = (typeof localStorage !== "undefined" && localStorage.getItem("products_seeded") === "true");
     const localProds = JSON.parse(localStorage.getItem("products") || "null");
-    if (productsCleared) {
-      productsDb = [];
-      window.productsDb = productsDb;
-      localStorage.setItem("products", "[]");
-    } else if (Array.isArray(localProds)) {
-      productsDb = localProds;
-      window.productsDb = productsDb;
-    } else if (!productsSeeded && typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.products) && INITIAL_BOOTSTRAP_SNAPSHOT.products.length > 0) {
-      localStorage.setItem("products", JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.products));
-      localStorage.setItem("products_seeded", "true");
-      productsDb = INITIAL_BOOTSTRAP_SNAPSHOT.products;
-      window.productsDb = productsDb;
-    } else {
-      productsDb = [];
-      window.productsDb = productsDb;
-      localStorage.setItem("products", "[]");
-    }
+    productsDb = Array.isArray(localProds) ? localProds : [];
+    window.productsDb = productsDb;
   } catch (e) {
     productsDb = [];
     window.productsDb = productsDb;
-    localStorage.setItem("products", "[]");
   }
 
-  // 3. Seed Parties if empty (First boot only)
+  // 3. Parties — never re-seed hardcoded snapshot parties in live mode
   try {
     const localParties = JSON.parse(localStorage.getItem("parties") || "null");
-    const partiesSeeded = (typeof localStorage !== "undefined" && localStorage.getItem("parties_seeded") === "true");
-    if (Array.isArray(localParties)) {
-      partiesDb = localParties;
-    } else if (!partiesSeeded && typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.parties)) {
-      localStorage.setItem("parties", JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.parties));
-      localStorage.setItem("parties_seeded", "true");
-      partiesDb = INITIAL_BOOTSTRAP_SNAPSHOT.parties;
-      window.partiesDb = partiesDb;
-    } else {
-      partiesDb = [];
-    }
+    partiesDb = Array.isArray(localParties) ? localParties : [];
+    window.partiesDb = partiesDb;
   } catch (e) {
     partiesDb = [];
+    window.partiesDb = partiesDb;
   }
 
-  // 4. Invoices Database - seed from snapshot on first load for 0ms instant loading
+  // 4. Invoices — never re-seed hardcoded snapshot invoices in live mode
   try {
     const localInvs = JSON.parse(localStorage.getItem("invoices") || "null");
-    const hasClearedHistory = (typeof localStorage !== "undefined" && (localStorage.getItem("database_history_cleared") === "true" || !!localStorage.getItem("database_history_cleared_at")));
-    const invoicesSeeded = (typeof localStorage !== "undefined" && localStorage.getItem("invoices_seeded") === "true");
-    if (hasClearedHistory) {
-      invoicesDb = [];
-    } else if (Array.isArray(localInvs)) {
-      invoicesDb = localInvs;
-    } else if (!invoicesSeeded && typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.invoices) && INITIAL_BOOTSTRAP_SNAPSHOT.invoices.length > 0) {
-      invoicesDb = INITIAL_BOOTSTRAP_SNAPSHOT.invoices;
-      localStorage.setItem("invoices", JSON.stringify(invoicesDb));
-      localStorage.setItem("invoices_seeded", "true");
-    } else {
-      invoicesDb = [];
-    }
+    invoicesDb = Array.isArray(localInvs) ? localInvs : [];
   } catch (e) {
     invoicesDb = [];
   }
@@ -6970,29 +6879,11 @@ window.loadAllDatabases = function loadAllDatabases() {
   try {
     let invLocal = null;
     try {
-      invLocal = JSON.parse(localStorage.getItem("invoices") || "null") || JSON.parse(localStorage.getItem("invoices_db") || "null");
+      invLocal = JSON.parse(localStorage.getItem("invoices") || "null");
+      if (!Array.isArray(invLocal)) invLocal = JSON.parse(localStorage.getItem("invoices_db") || "null");
     } catch(e) {}
-    const hasCleared = (typeof localStorage !== "undefined" && (localStorage.getItem("database_history_cleared") === "true" || !!localStorage.getItem("database_history_cleared_at")));
-    if (hasCleared) {
-      invoicesDb = Array.isArray(invLocal) ? invLocal : [];
-    } else if (Array.isArray(invLocal) && invLocal.length > 0) {
-      invoicesDb = invLocal;
-      // Self-heal: If local storage only has partial invoices (e.g. only #EST-0002) and bootstrap snapshot has historical records, merge missing ones
-      if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.invoices) && INITIAL_BOOTSTRAP_SNAPSHOT.invoices.length > 0) {
-        const beforeLen = invoicesDb.length;
-        invoicesDb = window.mergeInvoicesNonDestructively(invoicesDb, INITIAL_BOOTSTRAP_SNAPSHOT.invoices);
-        if (invoicesDb.length !== beforeLen) {
-          try {
-            localStorage.setItem("invoices", JSON.stringify(invoicesDb));
-            localStorage.setItem("invoices_db", JSON.stringify(invoicesDb));
-          } catch(e) {}
-        }
-      }
-    } else if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.invoices) && INITIAL_BOOTSTRAP_SNAPSHOT.invoices.length > 0) {
-      invoicesDb = JSON.parse(JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.invoices));
-    } else {
-      invoicesDb = [];
-    }
+    // STRICT SINGLE SOURCE OF TRUTH: Never resurrect or merge hardcoded INITIAL_BOOTSTRAP_SNAPSHOT invoices!
+    invoicesDb = Array.isArray(invLocal) ? invLocal : [];
   } catch(e) {
     invoicesDb = [];
   }
@@ -7021,50 +6912,23 @@ window.loadAllDatabases = function loadAllDatabases() {
   window.invoicesDb = invoicesDb;
 
   try {
-    const productsCleared = (typeof localStorage !== "undefined" && localStorage.getItem("products_cleared") === "true");
     let prodLocal = null;
     try {
-      prodLocal = JSON.parse(localStorage.getItem("products") || "null") || JSON.parse(localStorage.getItem("products_db") || "null");
+      prodLocal = JSON.parse(localStorage.getItem("products") || "null");
+      if (!Array.isArray(prodLocal)) prodLocal = JSON.parse(localStorage.getItem("products_db") || "null");
     } catch(e) {}
-    if (productsCleared) {
-      productsDb = [];
-    } else if (Array.isArray(prodLocal) && prodLocal.length > 0) {
-      productsDb = prodLocal;
-    } else if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.products) && INITIAL_BOOTSTRAP_SNAPSHOT.products.length > 0) {
-      productsDb = JSON.parse(JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.products));
-      try {
-        localStorage.setItem("products", JSON.stringify(productsDb));
-        localStorage.setItem("products_db", JSON.stringify(productsDb));
-      } catch(e) {}
-    } else {
-      productsDb = (Array.isArray(prodLocal) && prodLocal.length > 0) ? prodLocal : (productsDb || []);
-    }
-    
-    // Client-side self-healing: Fix massive negative epoch numbers & backfill barcodes
-    const snapProds = (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.products)) ? INITIAL_BOOTSTRAP_SNAPSHOT.products : [];
+    // STRICT SINGLE SOURCE OF TRUTH: Never resurrect deleted products or reset stock <= 0 back to 100!
+    productsDb = Array.isArray(prodLocal) ? prodLocal : [];
+
+    // Guard only against corrupted NaN / impossible overflow numbers
     if (Array.isArray(productsDb)) {
       let needsSaveLate = false;
       productsDb.forEach(p => {
         if (p) {
           let s = Number(p.stock);
-          if (isNaN(s) || s < -100000 || s > 10000000) p.stock = 0;
-          if ((!p.stock || p.stock === 0) && p.totalValue > 0 && p.price > 0) {
-            p.stock = Math.round(p.totalValue / p.price);
+          if (isNaN(s) || s < -100000 || s > 10000000) {
+            p.stock = 0;
             needsSaveLate = true;
-          }
-          if (snapProds.length > 0) {
-            const master = snapProds.find(m => m && (m.id === p.id || (m.description && p.description && m.description.trim().toLowerCase() === p.description.trim().toLowerCase())));
-            if (master) {
-              if (!p.barcode && master.barcode) {
-                p.barcode = master.barcode;
-                needsSaveLate = true;
-              }
-              if (p.stock === undefined || p.stock === null || p.stock <= 0) {
-                p.stock = master.stock || 100;
-                p.status = master.status || "In Stock";
-                needsSaveLate = true;
-              }
-            }
           }
         }
       });
@@ -7078,21 +6942,11 @@ window.loadAllDatabases = function loadAllDatabases() {
   try {
     let partyLocal = null;
     try {
-      partyLocal = JSON.parse(localStorage.getItem("parties") || "null") || JSON.parse(localStorage.getItem("parties_db") || "null");
+      partyLocal = JSON.parse(localStorage.getItem("parties") || "null");
+      if (!Array.isArray(partyLocal)) partyLocal = JSON.parse(localStorage.getItem("parties_db") || "null");
     } catch(e) {}
-    const partiesSeeded = (typeof localStorage !== "undefined" && localStorage.getItem("parties_seeded") === "true");
-    if (Array.isArray(partyLocal) && partyLocal.length > 0) {
-      partiesDb = partyLocal;
-    } else if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.parties) && INITIAL_BOOTSTRAP_SNAPSHOT.parties.length > 0) {
-      partiesDb = JSON.parse(JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.parties));
-      try { 
-        localStorage.setItem("parties", JSON.stringify(partiesDb));
-        localStorage.setItem("parties_db", JSON.stringify(partiesDb));
-        localStorage.setItem("parties_seeded", "true"); 
-      } catch(e){}
-    } else {
-      partiesDb = (Array.isArray(partyLocal) && partyLocal.length > 0) ? partyLocal : [];
-    }
+    // STRICT SINGLE SOURCE OF TRUTH: Never resurrect deleted parties from hardcoded snapshot!
+    partiesDb = Array.isArray(partyLocal) ? partyLocal : [];
   } catch(e) {
     partiesDb = [];
   }
@@ -24176,8 +24030,8 @@ window.exportDataBackupJSON = function() {
     lastLogin: u.lastLogin
   }));
 
-  const exportProducts = (productsDb && productsDb.length > 0) ? productsDb : (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' ? INITIAL_BOOTSTRAP_SNAPSHOT.products : []);
-  const exportParties = (partiesDb && partiesDb.length > 0) ? partiesDb : (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' ? INITIAL_BOOTSTRAP_SNAPSHOT.parties : []);
+  const exportProducts = Array.isArray(productsDb) ? productsDb : [];
+  const exportParties = Array.isArray(partiesDb) ? partiesDb : [];
   const exportInvoices = typeof window.filterOutDeletedInvoices === 'function' ? window.filterOutDeletedInvoices(invoicesDb || []) : (invoicesDb || []);
 
   const backupObj = {
@@ -25148,26 +25002,16 @@ window.importDataFromMasterExcel = async function(event) {
 
       // Catalog safety: Retain active catalog or seed standard catalog if Excel had 0 products
       let prodsNote = "";
-      if (importedProducts.length === 0) {
-        if (Array.isArray(productsDb) && productsDb.length > 0) {
-          importedProducts = productsDb;
-          prodsNote = " (Retained active catalog)";
-        } else if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.products) && INITIAL_BOOTSTRAP_SNAPSHOT.products.length > 0) {
-          importedProducts = JSON.parse(JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.products));
-          prodsNote = " (Restored standard catalog)";
-        }
+      if (importedProducts.length === 0 && Array.isArray(productsDb) && productsDb.length > 0) {
+        importedProducts = productsDb;
+        prodsNote = " (Retained active catalog)";
       }
 
       // Customer safety: Retain active customers if Excel had 0 customers
       let partiesNote = "";
-      if (importedParties.length === 0) {
-        if (Array.isArray(partiesDb) && partiesDb.length > 0) {
-          importedParties = partiesDb;
-          partiesNote = " (Retained active customers)";
-        } else if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.parties) && INITIAL_BOOTSTRAP_SNAPSHOT.parties.length > 0) {
-          importedParties = JSON.parse(JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.parties));
-          partiesNote = " (Restored standard customers)";
-        }
+      if (importedParties.length === 0 && Array.isArray(partiesDb) && partiesDb.length > 0) {
+        importedParties = partiesDb;
+        partiesNote = " (Retained active customers)";
       }
 
       const confirmMsg = `📊 IMPORT & MERGE MASTER EXCEL DATABASE (.XLSX)?\n\n` +
@@ -25550,8 +25394,8 @@ window.sendBackupToWhatsApp = function(targetPhone) {
 
 window.shareStoreBackupFiles = async function(options = {}) {
   if (typeof loadAllDatabases === 'function') loadAllDatabases();
-  const exportProducts = (productsDb && productsDb.length > 0) ? productsDb : (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' ? INITIAL_BOOTSTRAP_SNAPSHOT.products : []);
-  const exportParties = (partiesDb && partiesDb.length > 0) ? partiesDb : (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' ? INITIAL_BOOTSTRAP_SNAPSHOT.parties : []);
+  const exportProducts = Array.isArray(productsDb) ? productsDb : [];
+  const exportParties = Array.isArray(partiesDb) ? partiesDb : [];
   const exportInvoices = typeof window.filterOutDeletedInvoices === 'function' ? window.filterOutDeletedInvoices(invoicesDb || []) : (invoicesDb || []);
 
   const backupObj = {
@@ -25726,8 +25570,8 @@ window.sendDataBackupToEmail = async function(options = {}) {
     return { ok: false, error: "missing_recipient" };
   }
 
-  const exportProducts = (productsDb && productsDb.length > 0) ? productsDb : (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' ? INITIAL_BOOTSTRAP_SNAPSHOT.products : []);
-  const exportParties = (partiesDb && partiesDb.length > 0) ? partiesDb : (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' ? INITIAL_BOOTSTRAP_SNAPSHOT.parties : []);
+  const exportProducts = Array.isArray(productsDb) ? productsDb : [];
+  const exportParties = Array.isArray(partiesDb) ? partiesDb : [];
   const exportInvoices = typeof window.filterOutDeletedInvoices === 'function' ? window.filterOutDeletedInvoices(invoicesDb || []) : (invoicesDb || []);
 
   const backupObj = {
@@ -25972,26 +25816,16 @@ window.importDataBackupJSON = function(event) {
 
       // Catalog safety: Retain active catalog or seed standard catalog if imported JSON had 0 products
       let prodsNote = "";
-      if (importedProducts.length === 0) {
-        if (Array.isArray(productsDb) && productsDb.length > 0) {
-          importedProducts = productsDb;
-          prodsNote = " (Retained active catalog)";
-        } else if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.products) && INITIAL_BOOTSTRAP_SNAPSHOT.products.length > 0) {
-          importedProducts = JSON.parse(JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.products));
-          prodsNote = " (Restored standard catalog)";
-        }
+      if (importedProducts.length === 0 && Array.isArray(productsDb) && productsDb.length > 0) {
+        importedProducts = productsDb;
+        prodsNote = " (Retained active catalog)";
       }
 
       // Customer safety: Retain active customers if imported JSON had 0 customers
       let partiesNote = "";
-      if (importedParties.length === 0) {
-        if (Array.isArray(partiesDb) && partiesDb.length > 0) {
-          importedParties = partiesDb;
-          partiesNote = " (Retained active customers)";
-        } else if (typeof INITIAL_BOOTSTRAP_SNAPSHOT !== 'undefined' && Array.isArray(INITIAL_BOOTSTRAP_SNAPSHOT.parties) && INITIAL_BOOTSTRAP_SNAPSHOT.parties.length > 0) {
-          importedParties = JSON.parse(JSON.stringify(INITIAL_BOOTSTRAP_SNAPSHOT.parties));
-          partiesNote = " (Restored standard customers)";
-        }
+      if (importedParties.length === 0 && Array.isArray(partiesDb) && partiesDb.length > 0) {
+        importedParties = partiesDb;
+        partiesNote = " (Retained active customers)";
       }
 
       const confirmMsg = `📦 IMPORT & MERGE STORE BACKUP?\n\n` +
