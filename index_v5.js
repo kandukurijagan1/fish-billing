@@ -16150,6 +16150,9 @@ function waitForMqttBotAck(cmdId, timeoutMs = 2800) {
 
 // Helper Functions for Dual-Mode Dispatch (Local HTTP + EMQX Cloud Mesh Relay with Delivery Confirmation)
 async function dispatchWhatsAppBotInvoice({ phone, text, filename, pdfBase64, pdfUrl = null }) {
+  // v5.5.40: Legacy automatic WhatsApp bot dispatch disabled.
+  // All WhatsApp sharing is now user-initiated via NativeWhatsAppShare (device WhatsApp).
+  return false;
   if (!phone) return false;
   const cleanPhone = formatWhatsAppPhone(phone);
   if (!cleanPhone) return false;
@@ -16189,6 +16192,9 @@ async function dispatchWhatsAppBotInvoice({ phone, text, filename, pdfBase64, pd
 }
 
 async function dispatchWhatsAppBotMessage({ phone, text }) {
+  // v5.5.40: Legacy automatic WhatsApp bot dispatch disabled.
+  // All WhatsApp sharing is now user-initiated via NativeWhatsAppShare (device WhatsApp).
+  return false;
   if (!phone) return false;
   const cleanPhone = formatWhatsAppPhone(phone);
   if (!cleanPhone) return false;
