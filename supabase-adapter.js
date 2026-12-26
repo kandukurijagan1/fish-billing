@@ -715,6 +715,57 @@
       }
     },
 
+    async getPaymentReceipt(idempotencyKey) {
+      const sb = initClient();
+      const key = String(idempotencyKey || "").trim();
+      if (!sb || typeof sb.rpc !== "function" || !key) {
+        return { ok: false, found: false };
+      }
+      try {
+        const { data, error } = await sb.rpc("get_payment_receipt", { p_idempotency_key: key });
+        if (error) {
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, found: false, error };
+          return { ok: false, found: false, error };
+        }
+        return data || { ok: false, found: false };
+      } catch (err) {
+        return { ok: false, found: false, error: err };
+      }
+    },
+
+    async cancelInvoiceAtomic(invoiceId, reason = "", idempotencyKey = null) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      if (!sb || typeof sb.rpc !== "function" || !invoiceId) return { ok: false, rpcMissing: true };
+      const idemKey = (idempotencyKey && String(idempotencyKey).trim())
+        ? String(idempotencyKey).trim()
+        : this._makeStableIdempotencyKey(`cancel:${invoiceId}`);
+      try {
+        const { data, error } = await sb.rpc("cancel_invoice_atomic", {
+          p_invoice_id: String(invoiceId),
+          p_reason: String(reason || ""),
+          p_idempotency_key: idemKey
+        });
+        if (error) {
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, idempotencyKey: idemKey, error };
+          return { ok: false, idempotencyKey: idemKey, error };
+        }
+        if (data && data.ok) {
+          this.broadcastMutation({
+            table: "invoices",
+            eventType: "UPSERT",
+            id: data.invoice_id || invoiceId,
+            newRow: { id: data.invoice_id || invoiceId, payment_status: "Cancelled", is_cancelled: true },
+            ...makeWriteMeta()
+          });
+          return { ok: true, idempotencyKey: idemKey, data };
+        }
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: { message: "Unexpected RPC response" } };
+      } catch (err) {
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: err };
+      }
+    },
+
     async verifyInvoiceToken(token) {
       const sb = initClient();
       const cleanToken = String(token || "").trim();
