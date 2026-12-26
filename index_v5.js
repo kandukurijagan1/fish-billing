@@ -16299,7 +16299,7 @@ window.autoDispatchInvoiceToWhatsApp = autoDispatchInvoiceToWhatsApp;
 window.triggerAutomatedWhatsAppDispatch = autoDispatchInvoiceToWhatsApp;
 
 // Dual-Mode Native Share: Ultra-Fast 0ms 1-Click WhatsApp Direct + Asynchronous Background Bot Dispatch
-window.shareInvoicePdfNative = function(details, btnEl = null, force1Click = false, precomputedBase64 = null) {
+window.shareInvoicePdfNative = async function(details, btnEl = null, force1Click = false, precomputedBase64 = null) {
   if (!details || !details.invoiceNo) {
     showFloatingToast("⚠️ Please add items to invoice before sharing!", "warning");
     return;
@@ -16343,22 +16343,35 @@ window.shareInvoicePdfNative = function(details, btnEl = null, force1Click = fal
     }
   }
 
-  // 1. INSTANT MESSAGE GENERATION (0ms - Pure Synchronous String Format)
+  // 1. If Bot is Offline and no Google Drive PDF URL exists yet, generate & upload PDF first (10s cap inside generateInvoicePdfBlob)
+  const isBotReady = whatsappBotStatus && (whatsappBotStatus.isReady || whatsappBotStatus.status === 'CONNECTED') && (typeof window.isLiveBotConnected === 'function' ? window.isLiveBotConnected() : true);
+  if (isBotReady && cleanPhone && typeof autoDispatchInvoiceToWhatsApp === 'function') {
+    showFloatingToast(`🚀 Sending Invoice #${details.invoiceNo} automatically via WhatsApp Bot to ${primaryName}...`, "info", 3500);
+    autoDispatchInvoiceToWhatsApp(details, null, precomputedBase64);
+    return true;
+  }
+
+  const existingPdfUrl = details.pdfUrl || details.googleDriveUrl || details.viewUrl || details.details?.pdfUrl || '';
+  if (!existingPdfUrl && typeof generateInvoicePdfBlob === 'function') {
+    try {
+      if (typeof showFloatingToast === 'function') {
+        showFloatingToast(`⏳ Saving Invoice #${details.invoiceNo} PDF to Google Drive for WhatsApp...`, "info", 4000);
+      }
+      const pdfRes = await generateInvoicePdfBlob(details);
+      if (pdfRes && pdfRes.pdfUrl) {
+        details.pdfUrl = pdfRes.pdfUrl;
+        if (details.details) details.details.pdfUrl = pdfRes.pdfUrl;
+      }
+    } catch (pdfErr) {
+      console.warn("Pre-WhatsApp PDF upload note:", pdfErr?.message || pdfErr);
+    }
+  }
+
   const fullShareText = typeof generateWhatsAppInvoiceMessage === 'function'
     ? generateWhatsAppInvoiceMessage(details)
     : formatInvoiceWhatsAppSummary(details);
 
   const waUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(fullShareText)}`;
-
-  // Check if WhatsApp Companion Bot is online and connected
-  const isBotReady = whatsappBotStatus && (whatsappBotStatus.isReady || whatsappBotStatus.status === 'CONNECTED') && (typeof window.isLiveBotConnected === 'function' ? window.isLiveBotConnected() : true);
-
-  if (isBotReady && cleanPhone && typeof autoDispatchInvoiceToWhatsApp === 'function') {
-    // ★ 100% AUTOMATIC BOT DISPATCH (Direct background send, NO new tabs or popups!)
-    showFloatingToast(`🚀 Sending Invoice #${details.invoiceNo} automatically via WhatsApp Bot to ${primaryName}...`, "info", 3500);
-    autoDispatchInvoiceToWhatsApp(details, null, precomputedBase64);
-    return true;
-  }
 
   // FALLBACK: When Bot is Offline / Disconnected, open manual 1-Click WhatsApp
   try {
