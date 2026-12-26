@@ -13462,16 +13462,17 @@ let invoiceModalAutoRemaining = 3;
 window.openQuickRecordPayment = function() {
   if (typeof switchTab === "function") switchTab("history");
   setTimeout(() => {
-    const statusSel = document.getElementById("history-filter-status") || document.getElementById("history-status-filter");
+    const statusSel = document.getElementById("filter-history-status");
     if (statusSel) {
-      const pendingOpt = Array.from(statusSel.options || []).find(o => /unpaid|partial|pending/i.test(o.value) || /unpaid|partial|pending/i.test(o.text));
-      if (pendingOpt) {
-        statusSel.value = pendingOpt.value;
+      const targetOpt = Array.from(statusSel.options || []).find(o => /outstanding/i.test(o.value) || /unpaid|partial|pending/i.test(o.value));
+      if (targetOpt) {
+        statusSel.value = targetOpt.value;
         statusSel.dispatchEvent(new Event("change", { bubbles: true }));
       }
     }
-    if (typeof loadInvoicesHistoryTable === "function") loadInvoicesHistoryTable();
-    const searchEl = document.getElementById("history-search");
+    if (typeof filterInvoicesByStatus === "function") filterInvoicesByStatus();
+    else if (typeof loadInvoicesHistoryTable === "function") loadInvoicesHistoryTable();
+    const searchEl = document.getElementById("search-history-input");
     if (searchEl) searchEl.focus();
   }, 60);
 };
