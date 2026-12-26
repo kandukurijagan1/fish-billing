@@ -13316,7 +13316,28 @@ window.saveCurrentInvoiceRecord = async function(actionType = 'save_only', btnEl
         products: productsDb,
         parties: partiesDb
       });
-      syncDatabaseToServer("invoices", invoiceRecord);
+      const syncPromise = syncDatabaseToServer("invoices", invoiceRecord);
+      if (syncPromise && typeof syncPromise.then === "function") {
+        syncPromise.then((res) => {
+          const invId = invoiceRecord.id || invoiceRecord.invoiceNo;
+          if (res && (res.ok === true || res.synced === true || res.cloudConfirmed === true)) {
+            invoiceRecord._cloudConfirmed = true;
+            invoiceRecord._offlinePending = false;
+            invoiceRecord._syncFailed = false;
+            if (typeof window.updateInvoiceSuccessSyncStatus === "function") window.updateInvoiceSuccessSyncStatus("confirmed", invId);
+          } else if (res && (res.queued === true || res.offline === true)) {
+            invoiceRecord._offlinePending = true;
+            if (typeof window.updateInvoiceSuccessSyncStatus === "function") window.updateInvoiceSuccessSyncStatus("queued", invId);
+          } else if (res && res.ok === false) {
+            invoiceRecord._syncFailed = true;
+            if (typeof window.updateInvoiceSuccessSyncStatus === "function") window.updateInvoiceSuccessSyncStatus("failed", invId);
+          }
+        }).catch(() => {
+          const invId = invoiceRecord.id || invoiceRecord.invoiceNo;
+          invoiceRecord._syncFailed = true;
+          if (typeof window.updateInvoiceSuccessSyncStatus === "function") window.updateInvoiceSuccessSyncStatus("failed", invId);
+        });
+      }
       if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
     } catch (err) {
       console.warn("Unable to sync invoice to cloud:", err);
