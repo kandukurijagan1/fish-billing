@@ -22,6 +22,7 @@ const PUBLIC_ASSET_ALLOWLIST = [
   'robots.txt',
   'sitemap.xml',
   'googledc3cb7e993062d30.html',
+  'google680dfb269acaf41d.html',
   'icon-192.png',
   'icon-512.png',
   'lord_ganesha.jpg',
