@@ -2688,6 +2688,55 @@ function processRealtimeSyncMessage(msg, source = 'mesh') {
     window.lastSyncTimeMs = Date.now();
     if (typeof window.updateRealtimePresenceHUD === 'function') window.updateRealtimePresenceHUD("live");
 
+  } else if (msg.type === 'invoices_cleared') {
+    window._syncEpoch = (window._syncEpoch || 0) + 1;
+    window._lastCloudSyncTimestamp = null;
+    invoicesDb = [];
+    window.invoicesDb = [];
+    window._lastInvFingerprint = '0_';
+    try {
+      localStorage.setItem("invoices", "[]");
+      localStorage.setItem("invoices_db", "[]");
+      localStorage.removeItem("deleted_invoice_ids");
+      localStorage.removeItem("database_history_cleared");
+      localStorage.removeItem("database_history_cleared_at");
+    } catch (e) {}
+    if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllInvoices === 'function') {
+      window.TurboIndexedDB.saveAllInvoices([]);
+    }
+    if (window.TurboDataStore && typeof window.TurboDataStore.rebuildIndexes === 'function') {
+      window.TurboDataStore.rebuildIndexes();
+    }
+    if (typeof elements !== 'undefined' && elements && elements.historyCount) elements.historyCount.textContent = "0";
+    if (typeof renderHistoryTableRows === 'function') renderHistoryTableRows([]);
+    if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
+    if (typeof window.renderCustomersDirectoryView === 'function') window.renderCustomersDirectoryView();
+    if (typeof autoSuggestInvoiceNo === 'function') autoSuggestInvoiceNo(true, "0001");
+    window.lastSyncTimeMs = Date.now();
+
+  } else if (msg.type === 'products_cleared') {
+    window._syncEpoch = (window._syncEpoch || 0) + 1;
+    window._lastCloudSyncTimestamp = null;
+    productsDb = [];
+    window.productsDb = [];
+    window._lastProdFingerprint = '0_';
+    try {
+      localStorage.setItem("products", "[]");
+      localStorage.setItem("products_db", "[]");
+      localStorage.removeItem("deleted_product_ids");
+      localStorage.removeItem("products_cleared");
+    } catch (e) {}
+    if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllProducts === 'function') {
+      window.TurboIndexedDB.saveAllProducts([]);
+    }
+    if (window.TurboDataStore && typeof window.TurboDataStore.rebuildIndexes === 'function') {
+      window.TurboDataStore.rebuildIndexes();
+    }
+    if (typeof loadProductsDatabaseTable === 'function') loadProductsDatabaseTable();
+    if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
+    if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
+    window.lastSyncTimeMs = Date.now();
+
   } else if (msg.type === 'DATABASE_MUTATED' || msg.action === 'DATABASE_MUTATED') {
     try {
       let _dpi = []; try { _dpi = JSON.parse(localStorage.getItem("deleted_party_ids")) || []; } catch(e){}
@@ -3798,6 +3847,7 @@ window.triggerDatabaseSync = async function(forceReload = false) {
           ? {}
           : { since: new Date(Date.parse(window._lastCloudSyncTimestamp) - 5000).toISOString() };
         const syncStartTime = new Date().toISOString();
+        const myEpoch = (window._syncEpoch || 0);
 
         const [invRes, prodRes, custRes, setRes, actRes] = await Promise.all([
           window.SupabaseDB.fetchInvoices(syncOpts),
@@ -3806,6 +3856,12 @@ window.triggerDatabaseSync = async function(forceReload = false) {
           window.SupabaseDB.fetchSettings(),
           (typeof window.SupabaseDB.fetchUserActivity === 'function') ? window.SupabaseDB.fetchUserActivity() : Promise.resolve(null)
         ]);
+
+        // Abort applying stale fetch results if a clear/delete happened while this sync was in flight!
+        if ((window._syncEpoch || 0) !== myEpoch) {
+          console.log("[Supabase] Discarding stale sync response superseded by local clear/delete.");
+          return { ok: false, stale: true };
+        }
 
         const isDemoNow = (typeof window.isDemoMode === 'function' && window.isDemoMode()) ||
                           (typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser()) ||
@@ -4636,6 +4692,8 @@ window._handleSupabaseRealtimeEvent = function(event) {
     // Bulk update / clear signal: apply instant clear OR run authoritative full sync
     if (eventType === 'BULK_SYNC') {
       if (event.cleared === true && table === 'invoices') {
+        window._syncEpoch = (window._syncEpoch || 0) + 1;
+        window._lastCloudSyncTimestamp = null;
         invoicesDb = [];
         window.invoicesDb = [];
         window._lastInvFingerprint = '0_';
@@ -4657,6 +4715,51 @@ window._handleSupabaseRealtimeEvent = function(event) {
         if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
         if (typeof window.renderCustomersDirectoryView === 'function') window.renderCustomersDirectoryView();
         if (typeof autoSuggestInvoiceNo === 'function') autoSuggestInvoiceNo(true, "0001");
+        return;
+      }
+      if (event.cleared === true && table === 'products') {
+        window._syncEpoch = (window._syncEpoch || 0) + 1;
+        window._lastCloudSyncTimestamp = null;
+        productsDb = [];
+        window.productsDb = [];
+        window._lastProdFingerprint = '0_';
+        try {
+          localStorage.setItem("products", "[]");
+          localStorage.setItem("products_db", "[]");
+          localStorage.removeItem("deleted_product_ids");
+          localStorage.removeItem("products_cleared");
+        } catch(e){}
+        if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllProducts === 'function') {
+          window.TurboIndexedDB.saveAllProducts([]);
+        }
+        if (window.TurboDataStore && typeof window.TurboDataStore.rebuildIndexes === 'function') {
+          window.TurboDataStore.rebuildIndexes();
+        }
+        if (typeof loadProductsDatabaseTable === 'function') loadProductsDatabaseTable();
+        if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
+        if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
+        return;
+      }
+      if (event.cleared === true && table === 'customers') {
+        window._syncEpoch = (window._syncEpoch || 0) + 1;
+        window._lastCloudSyncTimestamp = null;
+        partiesDb = [];
+        window.partiesDb = [];
+        window._lastCustFingerprint = '0_';
+        try {
+          localStorage.setItem("parties", "[]");
+          localStorage.setItem("parties_db", "[]");
+          localStorage.removeItem("deleted_party_ids");
+        } catch(e){}
+        if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllParties === 'function') {
+          window.TurboIndexedDB.saveAllParties([]);
+        }
+        if (window.TurboDataStore && typeof window.TurboDataStore.rebuildIndexes === 'function') {
+          window.TurboDataStore.rebuildIndexes();
+        }
+        if (typeof renderPartiesLists === 'function') renderPartiesLists([]);
+        if (typeof window.renderCustomersDirectoryView === 'function') window.renderCustomersDirectoryView();
+        if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
         return;
       }
       if (typeof window.triggerDatabaseSync === 'function') {
@@ -18173,7 +18276,7 @@ window.executeConfirmedDelete = function() {
   }
 };
 
-window.deleteSavedInvoice = function(identifier, skipConfirm = false) {
+window.deleteSavedInvoice = async function(identifier, skipConfirm = false) {
   if (typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser()) {
     if (typeof window.showProductBuyModal === 'function') {
       window.showProductBuyModal("To delete invoices, please upgrade to a Commercial License.");
@@ -18277,7 +18380,10 @@ window.deleteSavedInvoice = function(identifier, skipConfirm = false) {
     localStorage.setItem("deleted_invoice_ids", JSON.stringify(tombstones));
   } catch (e) {}
 
-  // 3. Purge immediately from invoicesDb using the central filter
+  // 3. Snapshot for rollback & purge immediately from invoicesDb
+  const prevInvoicesSnapshot = Array.isArray(invoicesDb) ? invoicesDb.slice() : [];
+  window._syncEpoch = (window._syncEpoch || 0) + 1;
+
   invoicesDb = window.filterOutDeletedInvoices(invoicesDb);
   invoicesDb = invoicesDb.filter(i => {
     if (!i) return false;
@@ -18300,14 +18406,28 @@ window.deleteSavedInvoice = function(identifier, skipConfirm = false) {
     if (cleanId && cleanId !== invNo) window.AaryanDB.deleteInvoice(cleanId);
   }
 
-  // 4b. Purge immediately from Supabase Cloud Database (with durable outbox fallback)
+  // 4b. Delete from Supabase Cloud Database FIRST and verify 0 rows remain!
   if (window.SupabaseDB && typeof window.SupabaseDB.deleteInvoice === 'function' && window.SupabaseDB.isConfigured()) {
-    window.persistWithOutbox(window.SupabaseDB.deleteInvoice(invId), "delete_record", { type: "invoice", id: invId, invoiceNo: invNo }, "delete invoice");
-    if (invNo && invNo !== invId) {
-      window.SupabaseDB.deleteInvoice(invNo).catch(() => {});
-    }
-    if (cleanId && cleanId !== invNo) {
-      window.SupabaseDB.deleteInvoice(cleanId).catch(() => {});
+    const delRes = await window.SupabaseDB.deleteInvoice(invId, invNo);
+    if (!delRes || (!delRes.ok && !delRes.blocked)) {
+      const errMsg = (delRes && delRes.error && delRes.error.message) ? delRes.error.message : "Database delete failed";
+      // Roll back optimistic local delete so UI always matches Supabase truth!
+      invoicesDb = prevInvoicesSnapshot;
+      window.invoicesDb = invoicesDb;
+      try {
+        localStorage.setItem("invoices", JSON.stringify(invoicesDb));
+        const curTs = window.getDeletedInvoiceTombstones().filter(a => !aliases.includes(a));
+        localStorage.setItem("deleted_invoice_ids", JSON.stringify(curTs));
+      } catch (e) {}
+      if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllInvoices === 'function') {
+        window.TurboIndexedDB.saveAllInvoices(invoicesDb);
+      }
+      if (typeof loadInvoicesHistoryTable === 'function') loadInvoicesHistoryTable();
+      if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
+      if (typeof showFloatingToast === 'function') {
+        showFloatingToast(`❌ Could not delete Invoice ${displayNo} in Supabase: ${errMsg}`, "error", 6000);
+      }
+      return;
     }
   }
 
@@ -19361,7 +19481,7 @@ function renderProductsTable(records) {
   if (totalValFooter) totalValFooter.textContent = `₹ ${formatCurrency(totalInventoryValueSum)}`;
 }
 
-window.deleteProductRowDb = function(id) {
+window.deleteProductRowDb = async function(id) {
   if (typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser()) {
     if (typeof window.showProductBuyModal === 'function') {
       window.showProductBuyModal("To delete products, please upgrade to a Commercial License.");
@@ -19369,25 +19489,35 @@ window.deleteProductRowDb = function(id) {
     return;
   }
   if (confirm("Delete product from inventory list permanently?")) {
+    const prevProductsSnapshot = Array.isArray(productsDb) ? productsDb.slice() : [];
+    window._syncEpoch = (window._syncEpoch || 0) + 1;
+
+    if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
+      const delRes = await window.SupabaseDB.deleteProduct(id);
+      if (!delRes || (!delRes.ok && !delRes.blocked)) {
+        const errMsg = (delRes && delRes.error && delRes.error.message) ? delRes.error.message : "Database delete failed";
+        productsDb = prevProductsSnapshot;
+        window.productsDb = productsDb;
+        if (typeof showFloatingToast === 'function') showFloatingToast(`❌ Could not delete product in Supabase: ${errMsg}`, "error", 6000);
+        return;
+      }
+    } else {
+      deleteProductFromServer(id);
+    }
+
     productsDb = (productsDb || []).filter(p => p && p.id !== id);
+    window.productsDb = productsDb;
     if (productsDb.length === 0) {
       localStorage.setItem("products_cleared", "true");
     }
     localStorage.setItem("products", JSON.stringify(productsDb));
-    
-    let deletedProdIds = [];
-    try {
-      deletedProdIds = JSON.parse(localStorage.getItem("deleted_product_ids")) || [];
-    } catch (e) { deletedProdIds = []; }
-    if (!deletedProdIds.includes(String(id))) {
-      deletedProdIds.push(String(id));
-      localStorage.setItem("deleted_product_ids", JSON.stringify(deletedProdIds));
-    }
+    localStorage.setItem("products_db", JSON.stringify(productsDb));
+    try { localStorage.removeItem("deleted_product_ids"); } catch(e){}
 
-    deleteProductFromServer(id);
     if (window.AaryanDB && window.AaryanDB.isReady) AaryanDB.saveAllProducts(productsDb);
     if (window.TurboIndexedDB) window.TurboIndexedDB.saveAllProducts(productsDb);
     if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
+    broadcastInterTabEvent('record_deleted', { recordType: 'product', id });
     loadProductsDatabaseTable();
     if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
     if (typeof window.broadcastDatabaseMutation === 'function') window.broadcastDatabaseMutation();
@@ -19402,55 +19532,62 @@ window.clearAllProductsDb = async function() {
     }
     return;
   }
+  if (window._isClearingProducts) return;
   if (!confirm("⚠️ Are you sure you want to delete ALL products from the database? This action is permanent and cannot be undone.")) {
     return;
   }
 
-  const allIds = (productsDb || []).map(p => p.id).filter(Boolean);
-  
-  localStorage.setItem("products_cleared", "true");
-  let deletedProdIds = [];
+  window._isClearingProducts = true;
   try {
-    deletedProdIds = JSON.parse(localStorage.getItem("deleted_product_ids")) || [];
-  } catch(e) {}
-  allIds.forEach(id => {
-    if (!deletedProdIds.includes(String(id))) deletedProdIds.push(String(id));
-  });
-  localStorage.setItem("deleted_product_ids", JSON.stringify(deletedProdIds));
+    window._syncEpoch = (window._syncEpoch || 0) + 1;
+    activeSyncPromise = null;
+    window._lastCloudSyncTimestamp = null;
 
-  productsDb = [];
-  window.productsDb = [];
-  localStorage.setItem("products", "[]");
-
-  if (window.AaryanDB && window.AaryanDB.isReady) AaryanDB.saveAllProducts([]);
-  if (window.TurboIndexedDB) window.TurboIndexedDB.saveAllProducts([]);
-  if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
-
-  // Delete from Supabase first and verify success!
-  if (window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.clearAllProducts === 'function') {
-    const clearProdRes = await window.SupabaseDB.clearAllProducts();
-    if (!clearProdRes || (!clearProdRes.ok && !clearProdRes.blocked)) {
-      showFloatingToast("❌ Could not clear products in Supabase Cloud. Please check connection.", "error", 5000);
-      if (typeof window.triggerDatabaseSync === 'function') window.triggerDatabaseSync(true);
-      return;
+    // Delete from Supabase FIRST and verify 0 rows remain!
+    if (window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.clearAllProducts === 'function') {
+      const clearProdRes = await window.SupabaseDB.clearAllProducts();
+      if (!clearProdRes || (!clearProdRes.ok && !clearProdRes.blocked)) {
+        const errMsg = (clearProdRes && clearProdRes.error && clearProdRes.error.message) ? clearProdRes.error.message : "Database delete failed";
+        showFloatingToast(`❌ Could not clear products in Supabase: ${errMsg}`, "error", 6000);
+        if (typeof window.triggerDatabaseSync === 'function') window.triggerDatabaseSync(true);
+        return;
+      }
+    } else {
+      if (typeof pushDirectToGoogleDatabase === 'function') {
+        pushDirectToGoogleDatabase("save_products", { products: [] });
+      }
+      if (typeof syncDatabaseToServer === 'function') {
+        syncDatabaseToServer("products", []);
+      }
     }
+
+    if (window.TurboOutboxQueue && typeof window.TurboOutboxQueue.getItems === 'function') {
+      const kept = window.TurboOutboxQueue.getItems().filter(it => it && it.action !== 'save_products' && !(it.action === 'delete_record' && it.payload && it.payload.type === 'product'));
+      window.TurboOutboxQueue.setItems(kept);
+    }
+
+    productsDb = [];
+    window.productsDb = [];
+    window._lastProdFingerprint = '0_';
     try {
+      localStorage.setItem("products", "[]");
+      localStorage.setItem("products_db", "[]");
       localStorage.removeItem("products_cleared");
       localStorage.removeItem("deleted_product_ids");
     } catch(e){}
-  } else {
-    if (typeof pushDirectToGoogleDatabase === 'function') {
-      pushDirectToGoogleDatabase("save_products", { products: [] });
-    }
-    if (typeof syncDatabaseToServer === 'function') {
-      syncDatabaseToServer("products", []);
-    }
-  }
 
-  loadProductsDatabaseTable();
-  if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
-  if (typeof window.broadcastDatabaseMutation === 'function') window.broadcastDatabaseMutation();
-  if (typeof showFloatingToast === 'function') showFloatingToast("🗑️ All products deleted successfully.", "success", 3000);
+    if (window.AaryanDB && window.AaryanDB.isReady) AaryanDB.saveAllProducts([]);
+    if (window.TurboIndexedDB) window.TurboIndexedDB.saveAllProducts([]);
+    if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
+    broadcastInterTabEvent('products_cleared', { clearedAt: Date.now() });
+
+    loadProductsDatabaseTable();
+    if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
+    if (typeof window.broadcastDatabaseMutation === 'function') window.broadcastDatabaseMutation();
+    if (typeof showFloatingToast === 'function') showFloatingToast("🗑️ All products deleted from Supabase & all devices.", "success", 3500);
+  } finally {
+    window._isClearingProducts = false;
+  }
 };
 
 window.filterProductsByStockStatus = function() {
@@ -19793,8 +19930,24 @@ window.deletePartyRowDb = async function(id, name = "") {
 
   // Delete strictly by ID when present! Never match by name across Receiver/Consignee!
   const matchByIdOnly = Boolean(targetId);
+  const prevPartiesSnapshot = Array.isArray(partiesDb) ? partiesDb.slice() : [];
+  window._syncEpoch = (window._syncEpoch || 0) + 1;
 
-  // 1. Instant optimistic local update (strict ID match when targetId exists)
+  // 1. Delete strictly by ID from Supabase FIRST and verify 0 matching rows remain!
+  if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
+    const delRes = await window.SupabaseDB.deleteCustomer(targetId, matchByIdOnly ? "" : targetName);
+    if (!delRes || (!delRes.ok && !delRes.blocked)) {
+      const errMsg = (delRes && delRes.error && delRes.error.message) ? delRes.error.message : "Database delete failed";
+      partiesDb = prevPartiesSnapshot;
+      window.partiesDb = partiesDb;
+      showFloatingToast(`❌ Could not delete party "${targetName}" in Supabase: ${errMsg}`, "error", 6000);
+      return;
+    }
+  } else if (typeof pushDirectToGoogleDatabase === "function") {
+    pushDirectToGoogleDatabase("delete_record", { type: "party", id: targetId });
+  }
+
+  // 2. Apply local removal only after Supabase confirmed success
   partiesDb = (partiesDb || []).filter(p => {
     if (!p) return false;
     const pId = String(p.id || "").trim();
@@ -19805,32 +19958,18 @@ window.deletePartyRowDb = async function(id, name = "") {
   window.partiesDb = partiesDb;
   try {
     localStorage.setItem("parties", JSON.stringify(partiesDb));
+    localStorage.setItem("parties_db", JSON.stringify(partiesDb));
     localStorage.setItem("parties_seeded", "true");
     localStorage.removeItem("deleted_party_ids");
   } catch(e){}
   if (window.TurboIndexedDB) window.TurboIndexedDB.saveAllParties(partiesDb);
   if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
 
-  // 2. Re-render UI immediately
+  // 3. Re-render UI immediately
   renderPartiesLists(partiesDb);
   populateBillingSelectors();
   if (typeof window.renderCustomersDirectoryView === 'function') {
     window.renderCustomersDirectoryView();
-  }
-
-  // 3. Delete strictly by ID from Supabase Cloud Database (with durable outbox fallback)
-  if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    const delRes = await window.persistWithOutbox(
-      window.SupabaseDB.deleteCustomer(targetId, matchByIdOnly ? "" : targetName),
-      "delete_record",
-      { type: "party", id: targetId || targetName },
-      "delete party"
-    );
-    if (delRes && !delRes.ok && !delRes.blocked) {
-      showFloatingToast(`⚠️ Party deletion queued to retry (network/RLS issue).`, "warning", 4000);
-    }
-  } else if (typeof pushDirectToGoogleDatabase === "function") {
-    pushDirectToGoogleDatabase("delete_record", { type: "party", id: targetId });
   }
 
   if (typeof window.broadcastDatabaseMutation === 'function') window.broadcastDatabaseMutation();
@@ -23938,21 +24077,32 @@ window.resetBillingDatabaseTo0001 = async function() {
     }
     return;
   }
-  if (confirm("⚠️ WARNING: This will permanently delete all saved invoices from history and reset your sequence to #0001!\n\nAre you sure you want to proceed?")) {
-    showFloatingToast("⏳ Clearing all invoice history from local & cloud database...", "info", 3000);
-    
-    // 1. Delete ALL invoices from Supabase PostgreSQL FIRST and verify success!
+  if (window._isClearingInvoices) return;
+  if (!confirm("⚠️ WARNING: This will permanently delete all saved invoices from history and reset your sequence to #0001!\n\nAre you sure you want to proceed?")) {
+    return;
+  }
+
+  window._isClearingInvoices = true;
+  try {
+    showFloatingToast("⏳ Clearing all invoice history from Supabase & local database...", "info", 3000);
+
+    // 0. Invalidate any in-flight sync so stale responses can NEVER overwrite cleared history back to 9 rows!
+    window._syncEpoch = (window._syncEpoch || 0) + 1;
+    activeSyncPromise = null;
+    window._lastCloudSyncTimestamp = null;
+
+    // 1. Delete ALL invoices from Supabase PostgreSQL FIRST and verify 0 active rows remain!
     if (window.SupabaseDB && typeof window.SupabaseDB.clearAllInvoices === 'function' && window.SupabaseDB.isConfigured()) {
       const clearRes = await window.SupabaseDB.clearAllInvoices();
       if (!clearRes || (!clearRes.ok && !clearRes.blocked)) {
         const errMsg = (clearRes && clearRes.error && clearRes.error.message) ? clearRes.error.message : "Database delete failed";
-        showFloatingToast(`❌ Could not clear Supabase invoice history: ${errMsg}`, "error", 6000);
+        showFloatingToast(`❌ Could not clear Supabase invoice history: ${errMsg}`, "error", 7000);
         if (typeof window.triggerDatabaseSync === 'function') window.triggerDatabaseSync(true);
         return;
       }
     }
 
-    // 2. Clear ALL stale invoice tombstones & outbox invoice entries so #0001 starts completely clean
+    // 2. Clear ALL stale invoice tombstones & outbox invoice entries (both saves and deletes!) so #0001 starts clean
     const clearTimestamp = Date.now();
     try {
       localStorage.removeItem("deleted_invoice_ids");
@@ -23962,7 +24112,7 @@ window.resetBillingDatabaseTo0001 = async function() {
     window.databaseHistoryClearedAt = 0;
 
     if (typeof window.TurboOutboxQueue !== 'undefined' && window.TurboOutboxQueue && typeof window.TurboOutboxQueue.getItems === 'function') {
-      const kept = window.TurboOutboxQueue.getItems().filter(it => it && it.action !== 'save_invoice' && it.action !== 'save_invoices');
+      const kept = window.TurboOutboxQueue.getItems().filter(it => it && it.action !== 'save_invoice' && it.action !== 'save_invoices' && !(it.action === 'delete_record' && it.payload && it.payload.type === 'invoice'));
       window.TurboOutboxQueue.setItems(kept);
     }
 
@@ -23975,10 +24125,10 @@ window.resetBillingDatabaseTo0001 = async function() {
       localStorage.setItem("invoices_db", "[]");
     } catch(e){}
     if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllInvoices === 'function') {
-      try { window.TurboIndexedDB.saveAllInvoices([]); } catch (e) {}
+      try { await window.TurboIndexedDB.saveAllInvoices([]); } catch (e) {}
     }
     if (window.AaryanDB && typeof window.AaryanDB.saveAllInvoices === 'function') {
-      try { window.AaryanDB.saveAllInvoices([]); } catch (e) {}
+      try { await window.AaryanDB.saveAllInvoices([]); } catch (e) {}
     }
     if (window.TurboDataStore && typeof window.TurboDataStore.rebuildIndexes === 'function') {
       window.TurboDataStore.rebuildIndexes();
@@ -24008,16 +24158,10 @@ window.resetBillingDatabaseTo0001 = async function() {
       broadcastInterTabEvent('invoices_cleared', { clearedAt: clearTimestamp });
     }
 
-    // 7. Only purge Google Sheets if Supabase is NOT configured
-    if (!(window.SupabaseDB && window.SupabaseDB.isConfigured())) {
-      const allInvsToDelete = [];
-      try {
-        await Promise.allSettled(allInvsToDelete.map(() => Promise.resolve()));
-      } catch (_) {}
-    }
-
-    showFloatingToast("✅ All invoice history cleared across Supabase & all devices! Next invoice starts at #0001.", "success", 5000);
+    showFloatingToast("✅ Verified: 0 invoices remain in Supabase! Next invoice starts at #0001.", "success", 5000);
     switchTab("billing");
+  } finally {
+    window._isClearingInvoices = false;
   }
 };
 

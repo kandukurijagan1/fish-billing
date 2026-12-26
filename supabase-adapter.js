@@ -263,6 +263,51 @@
       return writeQueues.has(key);
     },
 
+    cancelPendingWrites(prefix = "") {
+      let cleared = 0;
+      writeQueues.forEach((state, key) => {
+        if (!prefix || key.startsWith(prefix)) {
+          if (state && state.pending) {
+            for (const r of state.pending.resolvers) {
+              try { r({ ok: false, cancelled: true }); } catch (_) {}
+            }
+            state.pending = null;
+            cleared += 1;
+          }
+          if (state && !state.running) {
+            writeQueues.delete(key);
+          }
+        }
+      });
+      return cleared;
+    },
+
+    async _verifyZeroRemaining(sb, table, filterFn, activeOnly = false) {
+      try {
+        let q = sb.from(table).select("id", { count: "exact", head: true });
+        if (activeOnly) q = q.eq("is_deleted", false);
+        if (typeof filterFn === "function") q = filterFn(q);
+        const res = await q;
+        if (!res) return { ok: true, remaining: 0 };
+        if (res.error) return { ok: false, error: res.error, remaining: -1 };
+        const remaining = (typeof res.count === "number")
+          ? res.count
+          : (Array.isArray(res.data) ? res.data.length : 0);
+        if (remaining > 0) {
+          return {
+            ok: false,
+            remaining,
+            error: {
+              message: `${remaining} row(s) still remain in Supabase "${table}". Check your active Google login session and Supabase DELETE RLS policy.`
+            }
+          };
+        }
+        return { ok: true, remaining: 0 };
+      } catch (e) {
+        return { ok: false, error: e, remaining: -1 };
+      }
+    },
+
     // --- SUPABASE AUTH (Option A: Authenticated JWT Sessions + RLS) ---
     async getSession() {
       const sb = initClient();
@@ -642,41 +687,63 @@
       });
     },
 
-    async deleteInvoice(idOrInvoiceNo) {
+    async deleteInvoice(idOrInvoiceNo, fallbackInvoiceNo = "") {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
-      if (!sb || !idOrInvoiceNo) return { ok: false, error: "not_configured" };
+      if (!sb || (!idOrInvoiceNo && !fallbackInvoiceNo)) return { ok: false, error: "not_configured" };
 
-      const rawId = String(idOrInvoiceNo).trim();
+      const rawId = String(idOrInvoiceNo || fallbackInvoiceNo).trim();
       const clean = rawId.replace(/^#/, '');
+      const altNo = String(fallbackInvoiceNo || "").trim();
+      const altClean = altNo.replace(/^#/, '');
       const meta = makeWriteMeta();
-      this.broadcastMutation({
-        table: "invoices",
-        eventType: "DELETE",
-        id: rawId,
-        oldRow: { id: rawId, invoice_no: clean },
-        ...meta
-      });
-      return enqueueWrite(`invoice:${clean || rawId}`, async () => {
+      const queueKey = `invoice:${rawId}`;
+
+      return enqueueWrite(queueKey, async () => {
         try {
-          const filter = `id.eq.${quotePgVal(rawId)},id.eq.${quotePgVal(clean)},invoice_no.eq.${quotePgVal(rawId)},invoice_no.eq.${quotePgVal(clean)}`;
+          const clauses = new Set([
+            `id.eq.${quotePgVal(rawId)}`,
+            `id.eq.${quotePgVal(clean)}`,
+            `invoice_no.eq.${quotePgVal(rawId)}`,
+            `invoice_no.eq.${quotePgVal(clean)}`
+          ]);
+          if (altNo) {
+            clauses.add(`invoice_no.eq.${quotePgVal(altNo)}`);
+            clauses.add(`invoice_no.eq.${quotePgVal(altClean)}`);
+            clauses.add(`id.eq.${quotePgVal(altNo)}`);
+          }
+          const filter = Array.from(clauses).join(",");
+          let lastErr = null;
           const upRes = await sb.from("invoices")
             .update({ is_deleted: true, updated_at: meta.updatedAt })
             .or(filter);
           if (upRes && upRes.error) {
-            console.error("[Supabase] deleteInvoice update error:", upRes.error);
-            return { ok: false, error: upRes.error };
+            lastErr = upRes.error;
+            console.warn("[Supabase] deleteInvoice update error:", upRes.error);
           }
 
           const delRes = await sb.from("invoices")
             .delete()
             .or(filter);
           if (delRes && delRes.error) {
+            lastErr = delRes.error;
             console.error("[Supabase] deleteInvoice delete error:", delRes.error);
-            return { ok: false, error: delRes.error };
           }
 
-          return { ok: true };
+          const verify = await this._verifyZeroRemaining(sb, "invoices", q => q.or(filter), true);
+          if (!verify.ok) {
+            return { ok: false, error: lastErr || verify.error, remaining: verify.remaining };
+          }
+
+          // Broadcast DELETE ONLY after Supabase confirms the row is actually gone!
+          this.broadcastMutation({
+            table: "invoices",
+            eventType: "DELETE",
+            id: rawId,
+            oldRow: { id: rawId, invoice_no: altClean || clean },
+            ...meta
+          });
+          return { ok: true, remaining: 0 };
         } catch (err) {
           console.error("[Supabase] Delete invoice error:", err);
           return { ok: false, error: err };
@@ -687,15 +754,37 @@
     async clearAllInvoices() {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
-      if (!sb) return { ok: false, error: "not_configured" };
+      if (!sb) return { ok: false, error: { message: "Supabase client not configured" } };
 
       try {
-        const upRes = await sb.from("invoices").update({ is_deleted: true, updated_at: new Date().toISOString() }).not("id", "is", null);
-        if (upRes && upRes.error) return { ok: false, error: upRes.error };
+        this.cancelPendingWrites("invoice:");
+        let lastErr = null;
+        const nowIso = new Date().toISOString();
+        const upRes = await sb.from("invoices").update({ is_deleted: true, updated_at: nowIso }).not("id", "is", null);
+        if (upRes && upRes.error) {
+          lastErr = upRes.error;
+          console.warn("[Supabase] clearAllInvoices soft-delete error:", upRes.error);
+        }
         const delRes = await sb.from("invoices").delete().not("id", "is", null);
-        if (delRes && delRes.error) return { ok: false, error: delRes.error };
+        if (delRes && delRes.error) {
+          lastErr = delRes.error;
+          console.error("[Supabase] clearAllInvoices delete error:", delRes.error);
+        }
+
+        // Verify zero active rows actually remain (PostgREST returns error:null even on 0-row RLS blocks!)
+        const verify = await this._verifyZeroRemaining(sb, "invoices", q => q.not("id", "is", null), true);
+        if (!verify.ok) {
+          return { ok: false, error: lastErr || verify.error, remaining: verify.remaining };
+        }
+
+        // Also check hard-delete count just in case soft-deleted rows stayed behind
+        const hardVerify = await this._verifyZeroRemaining(sb, "invoices", q => q.not("id", "is", null), false);
+        if (!hardVerify.ok && hardVerify.remaining > 0) {
+          console.warn(`[Supabase] clearAllInvoices: ${hardVerify.remaining} soft-deleted row(s) retained (DELETE RLS policy may be restricted).`);
+        }
+
         this.broadcastMutation({ table: "invoices", eventType: "BULK_SYNC", cleared: true, ...makeWriteMeta() });
-        return { ok: true };
+        return { ok: true, remaining: 0, softDeletedRemaining: hardVerify.remaining > 0 ? hardVerify.remaining : 0 };
       } catch (err) {
         console.error("[Supabase] Clear all invoices error:", err);
         return { ok: false, error: err };
@@ -833,20 +922,25 @@
       if (!sb || !id) return { ok: false };
       const targetId = String(id);
       const meta = makeWriteMeta();
-      this.broadcastMutation({
-        table: "products",
-        eventType: "DELETE",
-        id: targetId,
-        oldRow: { id: targetId },
-        ...meta
-      });
       return enqueueWrite(`product:${targetId}`, async () => {
         try {
+          let lastErr = null;
           const upRes = await sb.from("products").update({ is_deleted: true, updated_at: meta.updatedAt }).eq("id", targetId);
-          if (upRes && upRes.error) return { ok: false, error: upRes.error };
+          if (upRes && upRes.error) lastErr = upRes.error;
           const delRes = await sb.from("products").delete().eq("id", targetId);
-          if (delRes && delRes.error) return { ok: false, error: delRes.error };
-          return { ok: true };
+          if (delRes && delRes.error) lastErr = delRes.error;
+          const verify = await this._verifyZeroRemaining(sb, "products", q => q.eq("id", targetId), true);
+          if (!verify.ok) {
+            return { ok: false, error: lastErr || verify.error, remaining: verify.remaining };
+          }
+          this.broadcastMutation({
+            table: "products",
+            eventType: "DELETE",
+            id: targetId,
+            oldRow: { id: targetId },
+            ...meta
+          });
+          return { ok: true, remaining: 0 };
         } catch (err) {
           console.error("[Supabase] deleteProduct error:", err);
           return { ok: false, error: err };
@@ -857,14 +951,20 @@
     async clearAllProducts() {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
-      if (!sb) return { ok: false };
+      if (!sb) return { ok: false, error: { message: "Supabase client not configured" } };
       try {
+        this.cancelPendingWrites("product:");
+        let lastErr = null;
         const upRes = await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).not("id", "is", null);
-        if (upRes && upRes.error) return { ok: false, error: upRes.error };
+        if (upRes && upRes.error) lastErr = upRes.error;
         const delRes = await sb.from("products").delete().not("id", "is", null);
-        if (delRes && delRes.error) return { ok: false, error: delRes.error };
+        if (delRes && delRes.error) lastErr = delRes.error;
+        const verify = await this._verifyZeroRemaining(sb, "products", q => q.not("id", "is", null), true);
+        if (!verify.ok) {
+          return { ok: false, error: lastErr || verify.error, remaining: verify.remaining };
+        }
         this.broadcastMutation({ table: "products", eventType: "BULK_SYNC", cleared: true, ...makeWriteMeta() });
-        return { ok: true };
+        return { ok: true, remaining: 0 };
       } catch (err) {
         console.error("[Supabase] clearAllProducts error:", err);
         return { ok: false, error: err };
@@ -941,15 +1041,21 @@
       invalidatePartiesCache();
 
       if (safeCustomers.length === 0) {
+        this.cancelPendingWrites("customer:");
+        let lastErr = null;
         const upRes = await sb.from("customers").update({ is_deleted: true, updated_at: new Date().toISOString() }).not("id", "is", null);
-        if (upRes && upRes.error) return { ok: false, error: upRes.error };
+        if (upRes && upRes.error) lastErr = upRes.error;
         const delRes = await sb.from("customers").delete().not("id", "is", null);
-        if (delRes && delRes.error) return { ok: false, error: delRes.error };
+        if (delRes && delRes.error) lastErr = delRes.error;
+        const verify = await this._verifyZeroRemaining(sb, "customers", q => q.not("id", "is", null), true);
+        if (!verify.ok) {
+          return { ok: false, error: lastErr || verify.error, remaining: verify.remaining };
+        }
         try {
           await sb.from("settings").upsert({ key: "parties_list", value: [], updated_at: new Date().toISOString() }, { onConflict: "key" });
         } catch (_) {}
         this.broadcastMutation({ table: "customers", eventType: "BULK_SYNC", cleared: true, count: 0, ...makeWriteMeta() });
-        return { ok: true, count: 0 };
+        return { ok: true, count: 0, remaining: 0 };
       }
 
       const nowIso = new Date().toISOString();
@@ -1027,23 +1133,21 @@
       const matchByIdOnly = Boolean(targetId);
       invalidatePartiesCache();
       const meta = makeWriteMeta();
-      this.broadcastMutation({
-        table: "customers",
-        eventType: "DELETE",
-        id: targetId || targetName,
-        oldRow: { id: targetId || targetName, ...(matchByIdOnly ? {} : { name: targetName }) },
-        ...meta
-      });
       return enqueueWrite(`customer:${targetId || targetName}`, async () => {
         try {
           const filter = matchByIdOnly
             ? `id.eq.${quotePgVal(targetId)}`
             : `name.eq.${quotePgVal(targetName)}`;
+          let lastErr = null;
           if (filter) {
             const upRes = await sb.from("customers").update({ is_deleted: true, updated_at: meta.updatedAt }).or(filter);
-            if (upRes && upRes.error) return { ok: false, error: upRes.error };
+            if (upRes && upRes.error) lastErr = upRes.error;
             const delRes = await sb.from("customers").delete().or(filter);
-            if (delRes && delRes.error) return { ok: false, error: delRes.error };
+            if (delRes && delRes.error) lastErr = delRes.error;
+            const verify = await this._verifyZeroRemaining(sb, "customers", q => q.or(filter), true);
+            if (!verify.ok) {
+              return { ok: false, error: lastErr || verify.error, remaining: verify.remaining };
+            }
           }
 
           // Clean ONLY the matching ID from legacy settings.parties_list if present (so fallback never resurrects it)
@@ -1066,7 +1170,14 @@
             }
           } catch (_) {}
 
-          return { ok: true };
+          this.broadcastMutation({
+            table: "customers",
+            eventType: "DELETE",
+            id: targetId || targetName,
+            oldRow: { id: targetId || targetName, ...(matchByIdOnly ? {} : { name: targetName }) },
+            ...meta
+          });
+          return { ok: true, remaining: 0 };
         } catch (err) {
           console.error("[Supabase] deleteCustomer error:", err);
           return { ok: false, error: err };
