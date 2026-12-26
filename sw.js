@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.61.0-payment-no-dup-create';
+const CACHE_NAME = 'aaryan-aqua-v5.62.0-await-gdrive-pdf';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

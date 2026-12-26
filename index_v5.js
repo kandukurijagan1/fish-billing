@@ -16059,21 +16059,30 @@ async function generateInvoicePdfBlob(details) {
     reader.readAsDataURL(blob);
   });
 
-  // Asynchronously upload to Google Drive backend in parallel (non-blocking, fast local dispatch)
+  // Upload PDF to Google Drive and wait briefly (up to 10s) so the Drive link is ready for WhatsApp!
   let uploadedUrl = details.pdfUrl || details.googleDriveUrl || details.viewUrl || null;
   if (!uploadedUrl) {
-    uploadInvoicePdfToGoogleDrive(details, pdfBase64).then((url) => {
-      if (url) {
-        details.pdfUrl = url;
-        if (details.details) details.details.pdfUrl = url;
-        const idx = Array.isArray(invoicesDb) ? invoicesDb.findIndex(i => i && (i.id === details.id || String(i.invoiceNo) === String(details.invoiceNo))) : -1;
-        if (idx > -1) {
-          invoicesDb[idx].pdfUrl = url;
-          if (invoicesDb[idx].details) invoicesDb[idx].details.pdfUrl = url;
-          try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch (e) {}
+    try {
+      const uploadPromise = uploadInvoicePdfToGoogleDrive(details, pdfBase64).then((url) => {
+        if (url) {
+          details.pdfUrl = url;
+          if (details.details) details.details.pdfUrl = url;
+          const idx = Array.isArray(invoicesDb) ? invoicesDb.findIndex(i => i && (i.id === details.id || String(i.invoiceNo) === String(details.invoiceNo))) : -1;
+          if (idx > -1) {
+            invoicesDb[idx].pdfUrl = url;
+            if (invoicesDb[idx].details) invoicesDb[idx].details.pdfUrl = url;
+            try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch (e) {}
+          }
         }
-      }
-    }).catch(e => console.warn("Background Drive upload note:", e));
+        return url;
+      });
+      uploadedUrl = await Promise.race([
+        uploadPromise,
+        new Promise(resolve => setTimeout(() => resolve(null), 10000))
+      ]);
+    } catch (e) {
+      console.warn("Drive upload wait note:", e);
+    }
   }
 
   return { blob, pdfBase64, filename, pdfUrl: uploadedUrl || details.pdfUrl };
