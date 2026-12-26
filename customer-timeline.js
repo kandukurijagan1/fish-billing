@@ -58,12 +58,22 @@
   // --- 1. CORE SELF-HEALING & INSTALLMENT RECONCILIATION ENGINE ---
   window.ensureInvoicePaymentHistory = function (inv) {
     if (!inv) return [];
+    const _cacheKey = "aaryan_pay_hist_" + String(inv.id || inv.invoiceNo || "");
     if (!Array.isArray(inv.paymentHistory)) {
       if (inv.details && Array.isArray(inv.details.paymentHistory)) {
         inv.paymentHistory = inv.details.paymentHistory;
       } else {
         inv.paymentHistory = [];
       }
+    }
+    // Preserve multi-installment history & exact timestamps across Realtime syncs
+    if (_cacheKey !== "aaryan_pay_hist_") {
+      try {
+        const cached = JSON.parse(localStorage.getItem(_cacheKey) || "[]");
+        if (Array.isArray(cached) && cached.length > inv.paymentHistory.length) {
+          inv.paymentHistory = cached;
+        }
+      } catch (_) {}
     }
     
     const d = inv.details || {};
@@ -132,6 +142,10 @@
       inv.details.paidAmount = inv.paidAmount;
       inv.details.balanceDue = inv.balanceDue;
       inv.details.paymentStatus = inv.paymentStatus;
+    }
+
+    if (_cacheKey !== "aaryan_pay_hist_" && inv.paymentHistory.length > 0) {
+      try { localStorage.setItem(_cacheKey, JSON.stringify(inv.paymentHistory)); } catch (_) {}
     }
 
     return inv.paymentHistory;
