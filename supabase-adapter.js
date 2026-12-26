@@ -703,9 +703,9 @@
       if (!sb) return { ok: false, error: "not_configured" };
 
       try {
-        const upRes = await sb.from("invoices").update({ is_deleted: true, updated_at: new Date().toISOString() }).neq("id", "___nonexistent___");
+        const upRes = await sb.from("invoices").update({ is_deleted: true, updated_at: new Date().toISOString() }).not("id", "is", null);
         if (upRes && upRes.error) return { ok: false, error: upRes.error };
-        const delRes = await sb.from("invoices").delete().neq("id", "___nonexistent___");
+        const delRes = await sb.from("invoices").delete().not("id", "is", null);
         if (delRes && delRes.error) return { ok: false, error: delRes.error };
         this.broadcastMutation({ table: "invoices", eventType: "BULK_SYNC", cleared: true, ...makeWriteMeta() });
         return { ok: true };
@@ -867,9 +867,9 @@
       const sb = initClient();
       if (!sb) return { ok: false };
       try {
-        const upRes = await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).neq("id", "___nonexistent___");
+        const upRes = await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).not("id", "is", null);
         if (upRes && upRes.error) return { ok: false, error: upRes.error };
-        const delRes = await sb.from("products").delete().neq("id", "___nonexistent___");
+        const delRes = await sb.from("products").delete().not("id", "is", null);
         if (delRes && delRes.error) return { ok: false, error: delRes.error };
         this.broadcastMutation({ table: "products", eventType: "BULK_SYNC", cleared: true, ...makeWriteMeta() });
         return { ok: true };
@@ -926,7 +926,8 @@
               const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
               list = (pData && Array.isArray(pData.value)) ? pData.value : [];
             }
-            const idx = list.findIndex(p => p && (String(p.id) === String(sc.id) || String(p.name) === String(sc.name)));
+            // Match strictly by ID so a Receiver and Consignee with the same name NEVER overwrite each other!
+            const idx = list.findIndex(p => p && String(p.id) === String(sc.id));
             if (idx >= 0) {
               list[idx] = Object.assign({}, list[idx], sc);
             } else {
@@ -958,11 +959,24 @@
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
-      if (!sb || !Array.isArray(customers) || customers.length === 0) return { ok: false };
+      if (!sb || !Array.isArray(customers)) return { ok: false };
       const safeCustomers = sanitizePayload(customers);
 
       partiesListCache = safeCustomers;
       partiesListCacheAt = Date.now();
+      if (safeCustomers.length === 0) {
+        const { error: emptyErr } = await sb.from("settings").upsert({
+          key: "parties_list",
+          value: [],
+          updated_at: new Date().toISOString()
+        }, { onConflict: "key" });
+        if (emptyErr) {
+          invalidatePartiesCache();
+          return { ok: false, error: emptyErr };
+        }
+        this.broadcastMutation({ table: "customers", eventType: "BULK_SYNC", cleared: true, count: 0, ...makeWriteMeta() });
+        return { ok: true, count: 0 };
+      }
       const rows = safeCustomers.map(c => ({
         id: String(c.id),
         name: String(c.name || ""),
@@ -1020,19 +1034,9 @@
         const sb = initClient();
         if (!sb) return { ok: false, error: "not_configured" };
 
-        let deletedPartyIds = [];
-        try {
-          if (typeof localStorage !== "undefined") {
-            deletedPartyIds = JSON.parse(localStorage.getItem("deleted_party_ids")) || [];
-          }
-        } catch(e){}
-
-        const filterParties = (arr) => arr.filter(p => {
-          if (!p) return false;
-          const pId = String(p.id || '').trim();
-          const pName = String(p.name || '').trim();
-          return !deletedPartyIds.includes(pId) && !deletedPartyIds.includes(pName);
-        });
+        // Authoritative Supabase read: NEVER filter out rows using stale local deleted_party_ids tombstones
+        // (avoids split-brain where one device hides parties that still exist in PostgreSQL).
+        const filterParties = (arr) => arr.filter(Boolean);
 
         // Use short-TTL cache when fresh
         if (!options.since && partiesListCache && (Date.now() - partiesListCacheAt) < PARTIES_CACHE_TTL_MS) {
@@ -1041,8 +1045,8 @@
 
         // 1. First retrieve rich parties_list from settings table (contains type, state, etc.)
         try {
-          const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-          if (pData && Array.isArray(pData.value)) {
+          const { data: pData, error: pErr } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+          if (!pErr && pData && Array.isArray(pData.value)) {
             partiesListCache = pData.value;
             partiesListCacheAt = Date.now();
             return { ok: true, customers: filterParties(pData.value) };
@@ -1067,13 +1071,6 @@
         if (error) return { ok: false, error };
 
         const customers = (data || [])
-          .filter(row => {
-            if (!row) return false;
-            const rId = String(row.id || '').trim();
-            const rName = String(row.name || '').trim();
-            if (deletedPartyIds.includes(rId) || deletedPartyIds.includes(rName)) return false;
-            return true;
-          })
           .map(row => this.rowToCustomer(row))
           .filter(Boolean);
 
@@ -1087,21 +1084,23 @@
       if (!sb || (!id && !name)) return { ok: false };
       const targetId = String(id || "").trim();
       const targetName = String(name || "").trim();
+      // STRICT ID-ONLY DELETE when targetId exists!
+      // Prevents deleting a Consignee from also deleting a Receiver sharing the same business name.
+      const matchByIdOnly = Boolean(targetId);
       invalidatePartiesCache();
       const meta = makeWriteMeta();
       this.broadcastMutation({
         table: "customers",
         eventType: "DELETE",
         id: targetId || targetName,
-        oldRow: { id: targetId || targetName, name: targetName },
+        oldRow: { id: targetId || targetName, ...(matchByIdOnly ? {} : { name: targetName }) },
         ...meta
       });
       return enqueueWrite(`customer:${targetId || targetName}`, async () => {
         try {
-          let filter = targetId ? `id.eq.${quotePgVal(targetId)}` : '';
-          if (targetName) {
-            filter = filter ? `${filter},name.eq.${quotePgVal(targetName)}` : `name.eq.${quotePgVal(targetName)}`;
-          }
+          const filter = matchByIdOnly
+            ? `id.eq.${quotePgVal(targetId)}`
+            : `name.eq.${quotePgVal(targetName)}`;
           if (filter) {
             const upRes = await sb.from("customers").update({ is_deleted: true, updated_at: meta.updatedAt }).or(filter);
             if (upRes && upRes.error) return { ok: false, error: upRes.error };
@@ -1109,22 +1108,30 @@
             if (delRes && delRes.error) return { ok: false, error: delRes.error };
           }
 
-          // Also remove from settings.parties_list
-          const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+          // Also remove ONLY the matching row from settings.parties_list
+          const { data: pData, error: pReadErr } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+          if (pReadErr) return { ok: false, error: pReadErr };
           if (pData && Array.isArray(pData.value)) {
             const filtered = pData.value.filter(p => {
               if (!p) return false;
               const pId = String(p.id || '').trim();
               const pName = String(p.name || '').trim();
-              if (targetId && (pId === targetId || pName === targetId)) return false;
-              if (targetName && (pId === targetName || pName === targetName)) return false;
-              return true;
+              if (matchByIdOnly) {
+                return pId !== targetId;
+              }
+              return pName !== targetName;
             });
-            await sb.from("settings").upsert({
+            partiesListCache = filtered;
+            partiesListCacheAt = Date.now();
+            const { error: pUpErr } = await sb.from("settings").upsert({
               key: "parties_list",
               value: filtered,
               updated_at: meta.updatedAt
             }, { onConflict: "key" });
+            if (pUpErr) {
+              invalidatePartiesCache();
+              return { ok: false, error: pUpErr };
+            }
           }
           return { ok: true };
         } catch (err) {
