@@ -149,7 +149,7 @@ revoke all on public.customers from anon;
 revoke all on public.settings from anon;
 
 -- Grant minimum required privileges to authenticated role (RLS enforces row-level authorization)
-grant select on public.authorized_users to authenticated;
+grant select, insert, update, delete on public.authorized_users to authenticated;
 grant select, insert, update, delete on public.invoices to authenticated;
 grant select, insert, update, delete on public.products to authenticated;
 grant select, insert, update, delete on public.customers to authenticated;
@@ -161,7 +161,8 @@ drop policy if exists "Allow all on products" on public.products;
 drop policy if exists "Allow all on customers" on public.customers;
 drop policy if exists "Allow all on settings" on public.settings;
 
--- Authorized users: each signed-in non-anonymous user may read only their own row
+-- Authorized users: each signed-in non-anonymous user may read only their own row;
+-- primary owner (kandukurijagan99@gmail.com) manages all non-owner allowlist rows directly from Settings UI.
 drop policy if exists "Users read own allowlist entry" on public.authorized_users;
 create policy "Users read own allowlist entry"
 on public.authorized_users
@@ -169,7 +170,48 @@ for select
 to authenticated
 using (
   coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
-  and email = lower((select auth.jwt() ->> 'email'))
+  and (
+    email = lower((select auth.jwt() ->> 'email'))
+    or lower((select auth.jwt() ->> 'email')) = 'kandukurijagan99@gmail.com'
+  )
+);
+
+drop policy if exists "Owner inserts authorized_users" on public.authorized_users;
+create policy "Owner inserts authorized_users"
+on public.authorized_users
+for insert
+to authenticated
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and lower((select auth.jwt() ->> 'email')) = 'kandukurijagan99@gmail.com'
+  and email <> 'kandukurijagan99@gmail.com'
+);
+
+drop policy if exists "Owner updates authorized_users" on public.authorized_users;
+create policy "Owner updates authorized_users"
+on public.authorized_users
+for update
+to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and lower((select auth.jwt() ->> 'email')) = 'kandukurijagan99@gmail.com'
+  and email <> 'kandukurijagan99@gmail.com'
+)
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and lower((select auth.jwt() ->> 'email')) = 'kandukurijagan99@gmail.com'
+  and email <> 'kandukurijagan99@gmail.com'
+);
+
+drop policy if exists "Owner deletes authorized_users" on public.authorized_users;
+create policy "Owner deletes authorized_users"
+on public.authorized_users
+for delete
+to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and lower((select auth.jwt() ->> 'email')) = 'kandukurijagan99@gmail.com'
+  and email <> 'kandukurijagan99@gmail.com'
 );
 
 -- Helper expression repeated inline (no SECURITY DEFINER needed; never uses user_metadata or auth.role()):
@@ -467,7 +509,7 @@ using (
       and (
         au.role in ('super_admin', 'admin')
         or (
-          au.role in ('cashier', 'operator')
+          au.role in ('cashier', 'operator', 'viewer')
           and public.user_activity.email = lower((select auth.jwt() ->> 'email'))
         )
       )
@@ -484,7 +526,7 @@ with check (
     select 1 from public.authorized_users au
     where au.email = lower((select auth.jwt() ->> 'email'))
       and au.is_active = true
-      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator', 'viewer')
   )
 );
 
@@ -498,7 +540,7 @@ using (
     select 1 from public.authorized_users au
     where au.email = lower((select auth.jwt() ->> 'email'))
       and au.is_active = true
-      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator', 'viewer')
   )
 )
 with check (
@@ -508,7 +550,7 @@ with check (
     select 1 from public.authorized_users au
     where au.email = lower((select auth.jwt() ->> 'email'))
       and au.is_active = true
-      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator', 'viewer')
   )
 );
 

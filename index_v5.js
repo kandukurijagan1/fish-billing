@@ -5303,7 +5303,7 @@ window.loginAsFreeViewer = function(customData = {}) {
     console.log("[AUTH] Bypassing loginAsFreeViewer for authorized admin/staff:", email);
     const list = window.getAuthorizedUsersList ? window.getAuthorizedUsersList() : [];
     const u = list.find(x => (x.email || "").toLowerCase().trim() === email);
-    const role = (u && u.role) ? u.role : "admin";
+    const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(u && u.role, false) : ((u && u.role) ? u.role : "customer");
     const name = (u && u.name) ? u.name : email.split("@")[0];
     sessionStorage.removeItem("is_demo_mode");
     localStorage.removeItem("is_demo_mode");
@@ -22060,8 +22060,8 @@ window.renderUserManagerTable = function() {
 
     return `
       <tr style="border-bottom: 1px solid #e2e8f0; transition: background 0.15s; vertical-align: middle;" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='transparent'">
-        <td style="padding: 12px 14px;">
-          <div style="display: flex; align-items: center; gap: 10px;">
+        <td style="padding: 10px 10px;">
+          <div style="display: flex; align-items: center; gap: 8px;">
             <div style="width: 32px; height: 32px; border-radius: 50%; background: ${avatarBg}; color: #ffffff; font-weight: 700; display: flex; align-items: center; justify-content: center; font-size: 12.5px; box-shadow: 0 1px 2px rgba(0,0,0,0.1); flex-shrink: 0;">
               ${initial}
             </div>
@@ -22074,9 +22074,9 @@ window.renderUserManagerTable = function() {
         <td style="padding: 12px 14px;">
           <span style="color: #0369a1; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 600; background: #f0f9ff; border: 1px solid #bae6fd; padding: 2px 7px; border-radius: 5px; white-space: nowrap;">${escapeHtml(u.email)}</span>
         </td>
-        <td style="padding: 12px 14px;">${roleBadge}</td>
-        <td style="padding: 12px 14px;">${statusBadge}</td>
-        <td style="padding: 12px 14px; white-space: nowrap;">
+        <td style="padding: 10px 8px;">${roleBadge}</td>
+        <td style="padding: 10px 8px;">${statusBadge}</td>
+        <td style="padding: 10px 8px; white-space: nowrap;">
           ${u.lastLogin ? `
             <div style="display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;">
               <span style="color: #475569; font-size: 11.5px; font-weight: 600;">${lastLoginStr}</span>
@@ -22086,7 +22086,7 @@ window.renderUserManagerTable = function() {
             </div>
           ` : `<span style="color: #94a3b8; font-size: 12px; font-style: italic;">Never</span>`}
         </td>
-        <td style="padding: 12px 14px; text-align: right;">${actionBtns}</td>
+        <td style="padding: 10px 8px; text-align: right; white-space: nowrap;">${actionBtns}</td>
       </tr>
     `;
   }).join('');
@@ -22236,6 +22236,16 @@ window.saveUserAccessSubmit = async function(e) {
     window.showUserSupabaseSqlHelper(email, role, status === "active");
   }
 
+  // Automatically sync this user into Supabase public.authorized_users (no manual SQL needed once owner policies are active!)
+  if (window.SupabaseDB && typeof window.SupabaseDB.upsertAuthorizedUser === 'function') {
+    window.SupabaseDB.upsertAuthorizedUser(email, role, status === "active").then(res => {
+      if (res && res.ok) {
+        const sqlBox = document.getElementById("user-supabase-sql-helper");
+        if (sqlBox) sqlBox.style.display = "none";
+      }
+    }).catch(() => {});
+  }
+
   if (typeof window.renderUserManagerTable === 'function') {
     window.renderUserManagerTable();
   }
@@ -22261,6 +22271,15 @@ window.toggleUserStatus = async function(email) {
 
   if (typeof window.showUserSupabaseSqlHelper === 'function') {
     window.showUserSupabaseSqlHelper(normEmail, user.role || "customer", user.status === "active");
+  }
+
+  if (window.SupabaseDB && typeof window.SupabaseDB.upsertAuthorizedUser === 'function') {
+    window.SupabaseDB.upsertAuthorizedUser(normEmail, user.role || "customer", user.status === "active").then(res => {
+      if (res && res.ok) {
+        const sqlBox = document.getElementById("user-supabase-sql-helper");
+        if (sqlBox) sqlBox.style.display = "none";
+      }
+    }).catch(() => {});
   }
 
   if (typeof window.renderUserManagerTable === 'function') {
@@ -22308,7 +22327,7 @@ window.deleteAuthorizedUser = async function(email) {
   // 3. Save to localStorage and update globalSettings
   window.saveAuthorizedUsersList(list);
 
-  // 4. Save IMMEDIATELY to Supabase DB
+  // 4. Save IMMEDIATELY to Supabase DB (settings + public.authorized_users allowlist)
   if (typeof globalSettings !== 'undefined') {
     globalSettings.authorizedUsers = list;
     if (window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
@@ -22318,6 +22337,9 @@ window.deleteAuthorizedUser = async function(email) {
         console.warn("[Supabase] Failed to persist deleteAuthorizedUser to Supabase:", err);
       }
     }
+  }
+  if (window.SupabaseDB && typeof window.SupabaseDB.deleteAuthorizedUserRow === 'function') {
+    window.SupabaseDB.deleteAuthorizedUserRow(normEmail).catch(() => {});
   }
 
   // 5. If this user is currently in session on this device, force logout
@@ -22604,6 +22626,11 @@ window.applyRolePermissions = function(role) {
   if (typeof loadInvoicesHistoryTable === 'function') loadInvoicesHistoryTable();
   if (isSuperAdmin && typeof window.renderUserManagerTable === 'function') {
     window.renderUserManagerTable();
+  }
+  // Auto-reconcile all users from Settings into Supabase public.authorized_users once per session
+  if (isSuperAdmin && !window._didSyncAllowlistThisSession && window.SupabaseDB && typeof window.SupabaseDB.syncAuthorizedUsersAllowlist === 'function' && typeof window.getAuthorizedUsersList === 'function') {
+    window._didSyncAllowlistThisSession = true;
+    window.SupabaseDB.syncAuthorizedUsersAllowlist(window.getAuthorizedUsersList()).catch(() => {});
   }
 };
 

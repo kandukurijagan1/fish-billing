@@ -1134,6 +1134,87 @@
       });
     },
 
+    // --- AUTHORIZED USERS ALLOWLIST SYNC (Main Admin auto-syncs Settings users -> public.authorized_users) ---
+    async upsertAuthorizedUser(email, role = "customer", isActive = true) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      const normEmail = String(email || "").trim().toLowerCase();
+      if (!sb || !normEmail || normEmail === "kandukurijagan99@gmail.com" || normEmail === "backup-bot@aaryanaqua.internal") {
+        return { ok: false, skipped: true };
+      }
+      const r = String(role || "").toLowerCase().trim();
+      const dbRole = (r === "admin" || r === "full_access" || r === "client_admin" || r === "administrator")
+        ? "admin"
+        : ((r === "operator" || r === "staff" || r === "cashier" || r === "billing") ? "operator" : "viewer");
+      try {
+        const { error } = await sb.from("authorized_users").upsert({
+          email: normEmail,
+          role: dbRole,
+          is_active: Boolean(isActive)
+        }, { onConflict: "email" });
+        if (error) {
+          console.warn("[Supabase] upsertAuthorizedUser note:", error);
+          return { ok: false, error };
+        }
+        invalidateAuthCache();
+        return { ok: true, email: normEmail, role: dbRole, isActive: Boolean(isActive) };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
+    async deleteAuthorizedUserRow(email) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      const normEmail = String(email || "").trim().toLowerCase();
+      if (!sb || !normEmail || normEmail === "kandukurijagan99@gmail.com" || normEmail === "backup-bot@aaryanaqua.internal") {
+        return { ok: false, skipped: true };
+      }
+      try {
+        const { error } = await sb.from("authorized_users").delete().eq("email", normEmail);
+        if (error) {
+          console.warn("[Supabase] deleteAuthorizedUserRow note:", error);
+          return { ok: false, error };
+        }
+        invalidateAuthCache();
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
+    async syncAuthorizedUsersAllowlist(users) {
+      if (isDemoActive() || !Array.isArray(users)) return { ok: false, skipped: true };
+      const sb = initClient();
+      if (!sb) return { ok: false, error: "not_configured" };
+      const rows = [];
+      const seen = new Set();
+      users.forEach(u => {
+        if (!u || !u.email) return;
+        const normEmail = String(u.email).trim().toLowerCase();
+        if (!normEmail || seen.has(normEmail) || normEmail === "kandukurijagan99@gmail.com" || normEmail === "backup-bot@aaryanaqua.internal") return;
+        seen.add(normEmail);
+        const r = String(u.role || "").toLowerCase().trim();
+        const dbRole = (r === "admin" || r === "full_access" || r === "client_admin" || r === "administrator")
+          ? "admin"
+          : ((r === "operator" || r === "staff" || r === "cashier" || r === "billing") ? "operator" : "viewer");
+        const isActive = String(u.status || "active").toLowerCase().trim() === "active";
+        rows.push({ email: normEmail, role: dbRole, is_active: isActive });
+      });
+      if (rows.length === 0) return { ok: true, count: 0 };
+      try {
+        const { error } = await sb.from("authorized_users").upsert(rows, { onConflict: "email" });
+        if (error) {
+          console.warn("[Supabase] syncAuthorizedUsersAllowlist note:", error);
+          return { ok: false, error };
+        }
+        invalidateAuthCache();
+        return { ok: true, count: rows.length };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
     // --- USER LOGIN ACTIVITY (Live Last Login Tracking Across Devices) ---
     async recordUserLogin(email, displayName = "", role = "") {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
