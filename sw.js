@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.30.0-excel-suite-and-auto-backup';
+const CACHE_NAME = 'aaryan-aqua-v5.31.0-realtime-live-sync';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

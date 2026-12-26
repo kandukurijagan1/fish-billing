@@ -3554,10 +3554,18 @@ function deleteProductFromServer(id) {
   broadcastInterTabEvent('record_deleted', { recordType: 'product', id });
   if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.SupabaseDB.deleteProduct(id).catch(e => console.warn("[Supabase] Delete product error:", e));
+    window.SupabaseDB.deleteProduct(id).then(res => {
+      if (res && !res.ok && !res.blocked && window.TurboOutboxQueue) {
+        window.TurboOutboxQueue.enqueue("delete_record", { type: "product", id });
+      }
+    }).catch(e => {
+      console.warn("[Supabase] Delete product error:", e);
+      if (window.TurboOutboxQueue) window.TurboOutboxQueue.enqueue("delete_record", { type: "product", id });
+    });
+  } else {
+    pushDirectToGoogleDatabase("delete_record", { type: "product", id });
+    pushDirectToGoogleDatabase("save_products", { products: productsDb });
   }
-  pushDirectToGoogleDatabase("delete_record", { type: "product", id });
-  pushDirectToGoogleDatabase("save_products", { products: productsDb });
 }
 
 function deletePartyFromServer(id) {
@@ -3694,9 +3702,11 @@ window.triggerDatabaseSync = async function(forceReload = false) {
 
     activeSyncPromise = (async () => {
       try {
-        const syncOpts = (forceReload || !window._lastCloudSyncTimestamp)
+        const hasLastTs = Boolean(window._lastCloudSyncTimestamp && !isNaN(Date.parse(window._lastCloudSyncTimestamp)));
+        // 5-second safety overlap prevents missing rows due to small device/server clock skew
+        const syncOpts = (forceReload || !hasLastTs)
           ? {}
-          : { since: window._lastCloudSyncTimestamp };
+          : { since: new Date(Date.parse(window._lastCloudSyncTimestamp) - 5000).toISOString() };
         const syncStartTime = new Date().toISOString();
 
         const [invRes, prodRes, custRes, setRes] = await Promise.all([
@@ -3800,34 +3810,55 @@ window.triggerDatabaseSync = async function(forceReload = false) {
             if (validServerProds.length > 0) {
               const prodMap = new Map((productsDb || []).map(p => [p.id, p]));
               validServerProds.forEach(sp => {
-                prodMap.set(sp.id, Object.assign({}, prodMap.get(sp.id) || {}, sp));
+                const existing = prodMap.get(sp.id);
+                if (existing) {
+                  const sTs = Date.parse(sp.updatedAt || sp.updated_at || "") || 0;
+                  const lTs = Date.parse(existing.updatedAt || existing.updated_at || "") || 0;
+                  const localMeta = window._localMutationMeta && window._localMutationMeta[`products:${sp.id}`];
+                  if (localMeta && (Date.now() - localMeta.at) < 4000 && sTs > 0 && lTs > sTs) {
+                    return; // Preserve fresher in-flight local mutation
+                  }
+                  if (sTs > 0 && lTs > 0 && sTs < lTs && (Date.now() - (localMeta ? localMeta.at : 0)) < 4000) {
+                    return;
+                  }
+                  if (existing.stock !== sp.stock || existing.price !== sp.price || existing.discount !== sp.discount || existing.rate !== sp.rate || existing.description !== sp.description) {
+                    hasProductsChanged = true;
+                  }
+                } else {
+                  hasProductsChanged = true;
+                }
+                prodMap.set(sp.id, Object.assign({}, existing || {}, sp));
               });
-              productsDb = Array.from(prodMap.values());
-              window.productsDb = productsDb;
-              hasProductsChanged = true;
-              try { 
-                localStorage.setItem("products", JSON.stringify(productsDb));
-                localStorage.setItem("products_db", JSON.stringify(productsDb));
-              } catch(e){}
-              if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllProducts === 'function') {
-                window.TurboIndexedDB.saveAllProducts(productsDb);
+              if (hasProductsChanged) {
+                productsDb = Array.from(prodMap.values());
+                window.productsDb = productsDb;
+                try { 
+                  localStorage.setItem("products", JSON.stringify(productsDb));
+                  localStorage.setItem("products_db", JSON.stringify(productsDb));
+                } catch(e){}
+                if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllProducts === 'function') {
+                  window.TurboIndexedDB.saveAllProducts(productsDb);
+                }
               }
             }
           } else {
             const nowMs = Date.now();
             const recentMut = window.recentProductMutations || {};
-            const timeSinceLastWrite = nowMs - (window._lastWriteTimestamp || 0);
 
             const serverProdMap = new Map();
             validServerProds.forEach(sp => {
               if (!sp || !sp.id) return;
               const descKey = (sp.description || '').trim().toLowerCase();
               const mutTime = recentMut[sp.id] || recentMut[sp.description] || recentMut[descKey] || 0;
-              if (nowMs - mutTime < 30000 || timeSinceLastWrite < 15000) {
+              if (nowMs - mutTime < 5000) {
                 const localP = (productsDb || []).find(lp => lp && (lp.id === sp.id || (lp.description && lp.description.trim().toLowerCase() === descKey)));
                 if (localP && !_dpri.includes(String(localP.id))) {
-                  serverProdMap.set(sp.id, localP);
-                  return;
+                  const sTs = Date.parse(sp.updatedAt || sp.updated_at || "") || 0;
+                  const lTs = Date.parse(localP.updatedAt || localP.updated_at || "") || 0;
+                  if (lTs >= sTs) {
+                    serverProdMap.set(sp.id, localP);
+                    return;
+                  }
                 }
               }
               serverProdMap.set(sp.id, sp);
@@ -3934,13 +3965,20 @@ window.triggerDatabaseSync = async function(forceReload = false) {
           }
         }
 
-        if ((hasProductsChanged || forceReload) && !isTyping) {
-          const timeSinceLastWrite = Date.now() - (window._lastWriteTimestamp || 0);
-          if (timeSinceLastWrite >= 15000 || forceReload) {
-            if (activeTab === 'view-products' && typeof loadProductsDatabaseTable === 'function') {
+        if (hasProductsChanged || forceReload) {
+          if (activeTab === 'view-products' && typeof loadProductsDatabaseTable === 'function') {
+            if (!isTyping) {
               loadProductsDatabaseTable();
+            } else {
+              (productsDb || []).forEach(p => {
+                if (p && p.id && typeof updateProductDomRowFast === 'function') {
+                  updateProductDomRowFast(p.id, p.stock, p.status);
+                }
+              });
             }
           }
+          if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
+          if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
         }
 
         if ((hasPartiesChanged || forceReload) && !isTyping) {
@@ -4423,202 +4461,352 @@ try {
 
 // Auto-sync heartbeat: refresh data from Google Cloud with smart debouncing (no congestion)
 (function startAutoSyncHeartbeat() {
+  let lastPollMs = 0;
   setInterval(() => {
-    const timeSinceLastWrite = Date.now() - (window._lastWriteTimestamp || 0);
-    const timeSinceLastSync = Date.now() - (window.lastSyncTimeMs || 0);
-    if (navigator.onLine && !isSyncing && document.visibilityState === 'visible' && timeSinceLastWrite > 20000 && timeSinceLastSync > 40000) {
+    const isRealtimeLive = Boolean(window.SupabaseDB && typeof window.SupabaseDB.isRealtimeSubscribed === 'function' && window.SupabaseDB.isRealtimeSubscribed());
+    const minInterval = isRealtimeLive ? 30000 : 15000;
+    const now = Date.now();
+    if (navigator.onLine && !isSyncing && document.visibilityState === 'visible' && (now - lastPollMs) >= minInterval) {
+      lastPollMs = now;
       window.triggerDatabaseSync(false);
     }
-  }, 45000);
+  }, 15000);
 
   let lastFocusSync = 0;
   window.addEventListener('focus', () => {
-    const timeSinceLastWrite = Date.now() - (window._lastWriteTimestamp || 0);
-    if (navigator.onLine && !isSyncing && timeSinceLastWrite > 20000 && Date.now() - lastFocusSync > 45000) {
+    if (navigator.onLine && !isSyncing && Date.now() - lastFocusSync > 5000) {
       lastFocusSync = Date.now();
+      window.triggerDatabaseSync(false);
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && navigator.onLine && !isSyncing && Date.now() - lastFocusSync > 2000) {
+      lastFocusSync = Date.now();
+      if (window.SupabaseDB && typeof window.SupabaseDB.initRealtimeSubscription === 'function' && !window.SupabaseDB.isRealtimeSubscribed()) {
+        window.SupabaseDB.initRealtimeSubscription();
+      }
+      window.triggerDatabaseSync(false);
+    }
+  });
+
+  window.addEventListener('online', () => {
+    if (window.TurboOutboxQueue && typeof window.TurboOutboxQueue.flush === 'function') {
+      window.TurboOutboxQueue.flush();
+    }
+    if (window.SupabaseDB && typeof window.SupabaseDB.initRealtimeSubscription === 'function') {
+      window.SupabaseDB.initRealtimeSubscription();
+    }
+    if (!isSyncing) {
       window.triggerDatabaseSync(false);
     }
   });
 })();
 
 // ============================================================================
-// ⚡ SUPABASE REALTIME STREAMING ENGINE (<40ms Low-Latency Multi-Device Push)
+// ⚡ SUPABASE REALTIME STREAMING ENGINE (Private Broadcast ~50ms + WAL Stream)
 // ============================================================================
 window._recentLocalWrites = window._recentLocalWrites || {};
+window._lastServerUpdatedAtByRecord = window._lastServerUpdatedAtByRecord || {};
+window._lastBroadcastSeqByClient = window._lastBroadcastSeqByClient || {};
+window._localMutationMeta = window._localMutationMeta || {};
+
+window._handleSupabaseRealtimeEvent = function(event) {
+  try {
+    if (!event) return;
+
+    // 0. System status / reconnect catch-up
+    if (event.type === 'STATUS') {
+      if (event.status === 'RECONNECTED' && navigator.onLine && typeof window.triggerDatabaseSync === 'function') {
+        window.triggerDatabaseSync(false);
+      }
+      return;
+    }
+
+    if (!event.table) return;
+    const { table, eventType, newRow, oldRow, source, clientId, seq, updatedAt } = event;
+    const myClientId = (window.SupabaseDB && typeof window.SupabaseDB.getClientId === 'function')
+      ? window.SupabaseDB.getClientId()
+      : null;
+
+    // Ignore own broadcast echoes (never block other devices' rapid updates!)
+    if (source === 'broadcast' && myClientId && clientId && clientId === myClientId) {
+      return;
+    }
+
+    // Bulk update signal: pull fresh delta immediately
+    if (eventType === 'BULK_SYNC') {
+      if (typeof window.triggerDatabaseSync === 'function') {
+        window.triggerDatabaseSync(false);
+      }
+      return;
+    }
+
+    const activeTab = (typeof document !== 'undefined' && document.querySelector)
+      ? (document.querySelector('.content-view:not(.hidden)')?.id || '')
+      : '';
+    const activeEl = (typeof document !== 'undefined') ? document.activeElement : null;
+    const isTyping = Boolean(activeEl && ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName));
+
+    // Monotonic guard for out-of-order broadcast packets per (table, record, sender)
+    // and authoritative server updated_at guard for postgres_changes WAL packets.
+    const shouldAcceptEvent = (recordKey, incomingUpdatedAt) => {
+      if (source === 'broadcast' && clientId && typeof seq === 'number') {
+        const seqKey = `${recordKey}:${clientId}`;
+        const prevSeq = window._lastBroadcastSeqByClient[seqKey] || 0;
+        if (seq <= prevSeq) return false;
+        window._lastBroadcastSeqByClient[seqKey] = seq;
+      }
+      if (source === 'postgres_changes' && incomingUpdatedAt) {
+        const incomingMs = Date.parse(incomingUpdatedAt);
+        const prevServerMs = window._lastServerUpdatedAtByRecord[recordKey] || 0;
+        if (!isNaN(incomingMs)) {
+          if (prevServerMs && incomingMs < prevServerMs) return false;
+          window._lastServerUpdatedAtByRecord[recordKey] = incomingMs;
+        }
+      }
+      return true;
+    };
+
+    // 1. INVOICES STREAM
+    if (table === 'invoices') {
+      const row = newRow || oldRow;
+      if (!row || !row.id) return;
+      const recKey = `invoices:${row.id}`;
+      if (!shouldAcceptEvent(recKey, (newRow && newRow.updated_at) || updatedAt)) return;
+
+      if (eventType === 'DELETE' || (newRow && newRow.is_deleted)) {
+        invoicesDb = (invoicesDb || []).filter(i => i && i.id !== row.id && (!row.invoice_no || i.invoiceNo !== row.invoice_no));
+      } else if (newRow) {
+        const formattedInv = (window.SupabaseDB && window.SupabaseDB.rowToInvoice)
+          ? window.SupabaseDB.rowToInvoice(newRow)
+          : (newRow.raw_data || newRow);
+        if (formattedInv) {
+          const idx = (invoicesDb || []).findIndex(i => i && (i.id === row.id || (row.invoice_no && i.invoiceNo === row.invoice_no)));
+          if (idx >= 0) {
+            invoicesDb[idx] = Object.assign({}, invoicesDb[idx], formattedInv);
+          } else {
+            invoicesDb = Array.isArray(invoicesDb) ? invoicesDb : [];
+            invoicesDb.unshift(formattedInv);
+          }
+        }
+      }
+      window.invoicesDb = invoicesDb;
+      try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch(e){}
+      if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllInvoices === 'function') {
+        window.TurboIndexedDB.saveAllInvoices(invoicesDb);
+      }
+
+      if (activeTab === 'view-history' && !isTyping && typeof renderHistoryTableRows === 'function') {
+        renderHistoryTableRows(invoicesDb);
+      }
+      if (activeTab === 'view-dashboard' && typeof updateDashboardOverview === 'function') {
+        updateDashboardOverview();
+      }
+      if (typeof autoSuggestInvoiceNo === 'function') autoSuggestInvoiceNo(true);
+    }
+
+    // 2. PRODUCTS STREAM (sub-second cross-device stock sync, e.g. 20 -> 21)
+    else if (table === 'products') {
+      const row = newRow || oldRow;
+      if (!row || !row.id) return;
+      const recKey = `products:${row.id}`;
+      const incomingTs = (newRow && newRow.updated_at) || updatedAt || "";
+      if (!shouldAcceptEvent(recKey, incomingTs)) return;
+
+      const isDelete = eventType === 'DELETE' || Boolean(newRow && newRow.is_deleted);
+      // Do not revert an in-flight local click (e.g. rapid 21 -> 22) with an earlier DB echo
+      if (source === 'postgres_changes' && window.SupabaseDB && typeof window.SupabaseDB.hasPendingWrite === 'function' && window.SupabaseDB.hasPendingWrite(`product:${row.id}`)) {
+        return;
+      }
+      const existingIdx = (productsDb || []).findIndex(p => p && p.id === row.id);
+      const existingProd = existingIdx >= 0 ? productsDb[existingIdx] : null;
+      let changedMeaningfully = false;
+      let onlyStockChanged = false;
+      let formattedProd = null;
+
+      if (isDelete) {
+        if (existingIdx >= 0) {
+          productsDb = (productsDb || []).filter(p => p && p.id !== row.id);
+          changedMeaningfully = true;
+        }
+      } else if (newRow) {
+        formattedProd = (window.SupabaseDB && window.SupabaseDB.rowToProduct) ? window.SupabaseDB.rowToProduct(newRow) : {
+          id: newRow.id,
+          description: newRow.description || "",
+          hsn: newRow.hsn || "230990",
+          packSize: newRow.pack_size || "",
+          unit: newRow.unit || "NOS",
+          rate: Number(newRow.rate) || 0,
+          discount: Number(newRow.discount) || 0,
+          price: Number(newRow.price) || 0,
+          stock: Number(newRow.stock) || 0,
+          totalValue: Number(newRow.total_value) || 0,
+          status: newRow.status || (Number(newRow.stock) > 0 ? "In Stock" : "Out of Stock"),
+          barcode: newRow.barcode || "",
+          is_deleted: false,
+          updatedAt: incomingTs || new Date().toISOString()
+        };
+        if (existingProd) {
+          const stockChanged = Number(existingProd.stock) !== Number(formattedProd.stock) || existingProd.status !== formattedProd.status;
+          const metaChanged = existingProd.description !== formattedProd.description ||
+                              Number(existingProd.rate) !== Number(formattedProd.rate) ||
+                              Number(existingProd.discount) !== Number(formattedProd.discount) ||
+                              Number(existingProd.price) !== Number(formattedProd.price) ||
+                              existingProd.unit !== formattedProd.unit ||
+                              existingProd.packSize !== formattedProd.packSize;
+          changedMeaningfully = stockChanged || metaChanged;
+          onlyStockChanged = stockChanged && !metaChanged;
+          productsDb[existingIdx] = Object.assign({}, existingProd, formattedProd);
+        } else {
+          productsDb = Array.isArray(productsDb) ? productsDb : [];
+          productsDb.push(formattedProd);
+          changedMeaningfully = true;
+        }
+      }
+
+      window.productsDb = productsDb;
+      try { localStorage.setItem("products", JSON.stringify(productsDb)); } catch(e){}
+      if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllProducts === 'function') {
+        window.TurboIndexedDB.saveAllProducts(productsDb);
+      }
+
+      if (activeTab === 'view-products') {
+        if (isDelete) {
+          const rowEl = (typeof document !== 'undefined' && document.getElementById) ? document.getElementById(`prod-row-${row.id}`) : null;
+          if (rowEl && typeof rowEl.remove === 'function') rowEl.remove();
+          if (typeof recalculateProductTotalsAndKpisFast === 'function') recalculateProductTotalsAndKpisFast();
+          else if (!isTyping && typeof renderProductsTable === 'function') renderProductsTable(productsDb);
+        } else if (onlyStockChanged && formattedProd && typeof updateProductDomRowFast === 'function') {
+          // Fast surgical DOM update works even while typing in the search input!
+          updateProductDomRowFast(formattedProd.id, formattedProd.stock, formattedProd.status);
+        } else if (changedMeaningfully && !isTyping && typeof renderProductsTable === 'function') {
+          renderProductsTable(productsDb);
+        } else if (changedMeaningfully && formattedProd && typeof updateProductDomRowFast === 'function') {
+          updateProductDomRowFast(formattedProd.id, formattedProd.stock, formattedProd.status);
+        }
+      }
+
+      if (changedMeaningfully) {
+        if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
+        if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
+        if (!isDelete && formattedProd && typeof showFloatingToast === 'function' && (!myClientId || clientId !== myClientId)) {
+          showFloatingToast(`⚡ Live Sync: ${formattedProd.description} ➔ ${formattedProd.stock} ${formattedProd.unit || 'Units'}`, "info", 2200);
+        }
+      }
+      window.lastSyncTimeMs = Date.now();
+    }
+
+    // 3. CUSTOMERS STREAM
+    else if (table === 'customers') {
+      const row = newRow || oldRow;
+      if (!row || !row.id) return;
+      const recKey = `customers:${row.id}`;
+      if (!shouldAcceptEvent(recKey, (newRow && newRow.updated_at) || updatedAt)) return;
+
+      if (eventType === 'DELETE' || (newRow && newRow.is_deleted)) {
+        partiesDb = (partiesDb || []).filter(c => c && c.id !== row.id);
+      } else if (newRow) {
+        const formattedCust = (window.SupabaseDB && window.SupabaseDB.rowToCustomer) ? window.SupabaseDB.rowToCustomer(newRow) : {
+          id: newRow.id,
+          name: newRow.name || "",
+          company: newRow.company || newRow.name || "",
+          type: newRow.customer_type || newRow.type || "receiver",
+          phone: newRow.phone || "",
+          email: newRow.email || "",
+          address: newRow.address || "",
+          city: newRow.city || "",
+          state: newRow.state || "Andhra Pradesh",
+          stateCode: newRow.state_code || "37",
+          gstin: newRow.gstin || "",
+          is_deleted: false,
+          updatedAt: newRow.updated_at || new Date().toISOString()
+        };
+        const idx = (partiesDb || []).findIndex(c => c && c.id === row.id);
+        if (idx >= 0) {
+          partiesDb[idx] = Object.assign({}, partiesDb[idx], formattedCust);
+        } else {
+          partiesDb = Array.isArray(partiesDb) ? partiesDb : [];
+          partiesDb.push(formattedCust);
+        }
+      }
+      window.partiesDb = partiesDb;
+      try { localStorage.setItem("parties", JSON.stringify(partiesDb)); } catch(e){}
+      if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllParties === 'function') {
+        window.TurboIndexedDB.saveAllParties(partiesDb);
+      }
+
+      if (activeTab === 'view-parties' && !isTyping && typeof renderPartiesLists === 'function') {
+        renderPartiesLists(partiesDb);
+      }
+      if (activeTab === 'view-customers' && !isTyping && typeof window.renderCustomersDirectoryView === 'function') {
+        window.renderCustomersDirectoryView();
+      }
+      if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
+    }
+
+    // 4. SETTINGS STREAM (switch strictly on row key to prevent parties_list corrupting globalSettings)
+    else if (table === 'settings') {
+      if (!newRow) return;
+      const rowKey = newRow.key;
+      const stData = newRow.value !== undefined ? newRow.value : newRow.payload;
+      if (rowKey && !shouldAcceptEvent(`settings:${rowKey}`, newRow.updated_at || updatedAt)) return;
+
+      if (rowKey === 'parties_list') {
+        if (Array.isArray(stData)) {
+          let deletedPartyIds = [];
+          try { deletedPartyIds = JSON.parse(localStorage.getItem("deleted_party_ids")) || []; } catch(e){}
+          partiesDb = stData.filter(p => p && !deletedPartyIds.includes(String(p.id || '').trim()) && !deletedPartyIds.includes(String(p.name || '').trim()));
+          window.partiesDb = partiesDb;
+          try { localStorage.setItem("parties", JSON.stringify(partiesDb)); } catch(e){}
+          if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllParties === 'function') {
+            window.TurboIndexedDB.saveAllParties(partiesDb);
+          }
+          if (activeTab === 'view-parties' && !isTyping && typeof renderPartiesLists === 'function') {
+            renderPartiesLists(partiesDb);
+          }
+          if (activeTab === 'view-customers' && !isTyping && typeof window.renderCustomersDirectoryView === 'function') {
+            window.renderCustomersDirectoryView();
+          }
+          if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
+        }
+        return;
+      }
+
+      if (rowKey === 'global_settings' && stData && typeof stData === 'object' && !Array.isArray(stData)) {
+        globalSettings = Object.assign({}, globalSettings, stData);
+        window.globalSettings = globalSettings;
+        try { localStorage.setItem("settings", JSON.stringify(globalSettings)); } catch(e){}
+        if (Array.isArray(stData.authorizedUsers)) {
+          try { localStorage.setItem("authorized_users", JSON.stringify(stData.authorizedUsers)); } catch(e){}
+        }
+        if (typeof window.renderUserManagerTable === 'function') {
+          window.renderUserManagerTable();
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[Supabase Realtime Stream] Event error:", err);
+  }
+};
 
 window.initSupabaseRealtimeStream = function() {
-  if (window._hasInitRealtimeStream) return;
   if (!window.SupabaseDB || typeof window.SupabaseDB.onRealtimeEvent !== 'function') return;
   const isDemo = (typeof window.isDemoMode === 'function' && window.isDemoMode()) ||
                  (typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser()) ||
                  (typeof sessionStorage !== 'undefined' && sessionStorage.getItem("is_demo_mode") === "true");
   if (isDemo) return;
 
-  window._hasInitRealtimeStream = true;
-  console.log("⚡ [Supabase Realtime] Connecting to PostgreSQL WebSocket change stream...");
-
-  window.SupabaseDB.onRealtimeEvent((event) => {
-    try {
-      if (!event || !event.table) return;
-      const { table, eventType, newRow, oldRow } = event;
-      const now = Date.now();
-
-      // 1. INVOICES STREAM (<40ms)
-      if (table === 'invoices') {
-        const row = newRow || oldRow;
-        if (!row || !row.id) return;
-
-        // Deduplication: Ignore echo if this client just wrote this invoice locally
-        if (window._recentLocalWrites[row.id] && (now - window._recentLocalWrites[row.id] < 15000)) return;
-        if (row.invoice_no && window._recentLocalWrites[row.invoice_no] && (now - window._recentLocalWrites[row.invoice_no] < 15000)) return;
-
-        if (eventType === 'DELETE' || (newRow && newRow.is_deleted)) {
-          invoicesDb = (invoicesDb || []).filter(i => i && i.id !== row.id && i.invoiceNo !== row.invoice_no);
-        } else if (newRow) {
-          const formattedInv = (window.SupabaseDB.rowToInvoice) ? window.SupabaseDB.rowToInvoice(newRow) : (newRow.raw_data || newRow);
-          if (formattedInv) {
-            const idx = (invoicesDb || []).findIndex(i => i && (i.id === row.id || i.invoiceNo === row.invoice_no));
-            if (idx >= 0) {
-              invoicesDb[idx] = Object.assign({}, invoicesDb[idx], formattedInv);
-            } else {
-              invoicesDb.unshift(formattedInv);
-            }
-          }
-        }
-        window.invoicesDb = invoicesDb;
-        try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch(e){}
-        if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllInvoices === 'function') {
-          window.TurboIndexedDB.saveAllInvoices(invoicesDb);
-        }
-
-        const activeTab = document.querySelector('.content-view:not(.hidden)')?.id || '';
-        const isTyping = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-        if (activeTab === 'view-history' && !isTyping && typeof renderHistoryTableRows === 'function') {
-          renderHistoryTableRows(invoicesDb);
-        }
-        if (activeTab === 'view-dashboard' && typeof updateDashboardOverview === 'function') {
-          updateDashboardOverview();
-        }
-        if (typeof autoSuggestInvoiceNo === 'function') autoSuggestInvoiceNo(true);
-      }
-
-      // 2. PRODUCTS STREAM (<40ms)
-      else if (table === 'products') {
-        const row = newRow || oldRow;
-        if (!row || !row.id) return;
-
-        if (window._recentLocalWrites[row.id] && (now - window._recentLocalWrites[row.id] < 15000)) return;
-
-        if (eventType === 'DELETE' || (newRow && newRow.is_deleted)) {
-          productsDb = (productsDb || []).filter(p => p && p.id !== row.id);
-        } else if (newRow) {
-          const formattedProd = (window.SupabaseDB.rowToProduct) ? window.SupabaseDB.rowToProduct(newRow) : {
-            id: newRow.id,
-            description: newRow.description || "",
-            hsn: newRow.hsn || "230990",
-            packSize: newRow.pack_size || "",
-            unit: newRow.unit || "NOS",
-            rate: Number(newRow.rate) || 0,
-            discount: Number(newRow.discount) || 0,
-            price: Number(newRow.price) || 0,
-            stock: Number(newRow.stock) || 0,
-            totalValue: Number(newRow.total_value) || 0,
-            status: newRow.status || (Number(newRow.stock) > 0 ? "In Stock" : "Out of Stock"),
-            barcode: newRow.barcode || "",
-            is_deleted: false,
-            updatedAt: newRow.updated_at || new Date().toISOString()
-          };
-          const idx = (productsDb || []).findIndex(p => p && p.id === row.id);
-          if (idx >= 0) {
-            productsDb[idx] = Object.assign({}, productsDb[idx], formattedProd);
-          } else {
-            productsDb.push(formattedProd);
-          }
-        }
-        window.productsDb = productsDb;
-        try { localStorage.setItem("products", JSON.stringify(productsDb)); } catch(e){}
-        if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllProducts === 'function') {
-          window.TurboIndexedDB.saveAllProducts(productsDb);
-        }
-
-        const activeTab = document.querySelector('.content-view:not(.hidden)')?.id || '';
-        const isTyping = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-        if (activeTab === 'view-products' && !isTyping && typeof loadProductsDatabaseTable === 'function') {
-          loadProductsDatabaseTable();
-        }
-        if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
-      }
-
-      // 3. CUSTOMERS STREAM (<40ms)
-      else if (table === 'customers') {
-        const row = newRow || oldRow;
-        if (!row || !row.id) return;
-
-        if (window._recentLocalWrites[row.id] && (now - window._recentLocalWrites[row.id] < 15000)) return;
-
-        if (eventType === 'DELETE' || (newRow && newRow.is_deleted)) {
-          partiesDb = (partiesDb || []).filter(c => c && c.id !== row.id);
-        } else if (newRow) {
-          const formattedCust = (window.SupabaseDB.rowToCustomer) ? window.SupabaseDB.rowToCustomer(newRow) : {
-            id: newRow.id,
-            name: newRow.name || "",
-            company: newRow.company || newRow.name || "",
-            type: newRow.customer_type || newRow.type || "receiver",
-            phone: newRow.phone || "",
-            email: newRow.email || "",
-            address: newRow.address || "",
-            city: newRow.city || "",
-            state: newRow.state || "Andhra Pradesh",
-            stateCode: newRow.state_code || "37",
-            gstin: newRow.gstin || "",
-            is_deleted: false,
-            updatedAt: newRow.updated_at || new Date().toISOString()
-          };
-          const idx = (partiesDb || []).findIndex(c => c && c.id === row.id);
-          if (idx >= 0) {
-            partiesDb[idx] = Object.assign({}, partiesDb[idx], formattedCust);
-          } else {
-            partiesDb.push(formattedCust);
-          }
-        }
-        window.partiesDb = partiesDb;
-        try { localStorage.setItem("parties", JSON.stringify(partiesDb)); } catch(e){}
-        if (window.TurboIndexedDB && typeof window.TurboIndexedDB.saveAllParties === 'function') {
-          window.TurboIndexedDB.saveAllParties(partiesDb);
-        }
-
-        const activeTab = document.querySelector('.content-view:not(.hidden)')?.id || '';
-        const isTyping = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
-        if (activeTab === 'view-parties' && !isTyping && typeof renderPartiesLists === 'function') {
-          renderPartiesLists(partiesDb);
-        }
-        if (activeTab === 'view-customers' && !isTyping && typeof window.renderCustomersDirectoryView === 'function') {
-          window.renderCustomersDirectoryView();
-        }
-        if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
-      }
-
-      // 4. SETTINGS STREAM (<40ms)
-      else if (table === 'settings') {
-        if (newRow && (newRow.payload || newRow.value)) {
-          const stData = newRow.payload || newRow.value;
-          if (typeof stData === 'object') {
-            globalSettings = Object.assign({}, globalSettings, stData);
-            window.globalSettings = globalSettings;
-            try { localStorage.setItem("settings", JSON.stringify(globalSettings)); } catch(e){}
-            if (Array.isArray(stData.authorizedUsers)) {
-              try { localStorage.setItem("authorized_users", JSON.stringify(stData.authorizedUsers)); } catch(e){}
-            }
-            if (typeof window.renderUserManagerTable === 'function') {
-              window.renderUserManagerTable();
-            }
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[Supabase Realtime Stream] Event error:", err);
+  if (window._hasInitRealtimeStream) {
+    if (typeof window.SupabaseDB.initRealtimeSubscription === 'function' && !window.SupabaseDB.isRealtimeSubscribed?.()) {
+      window.SupabaseDB.initRealtimeSubscription();
     }
-  });
+    return;
+  }
+
+  window._hasInitRealtimeStream = true;
+  console.log("⚡ [Supabase Realtime] Connecting to private Broadcast + PostgreSQL WAL stream...");
+  window.SupabaseDB.onRealtimeEvent(window._handleSupabaseRealtimeEvent);
 };
 
 // --- SECURE GOOGLE DRIVE PDF ARCHIVE & CLOUD SYNC ENGINE ---
@@ -18221,6 +18409,48 @@ window.closeProductModal = function() {
   window.hideAppModal("product-modal");
 };
 
+function persistProductToSupabase(prod) {
+  if (!prod || !prod.id) return;
+  if (typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser()) return;
+  window._lastWriteTimestamp = Date.now();
+  window._localMutationMeta = window._localMutationMeta || {};
+  window._localMutationMeta[`products:${prod.id}`] = {
+    at: Date.now(),
+    stock: prod.stock,
+    price: prod.price,
+    discount: prod.discount
+  };
+  if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
+    window.SupabaseDB.upsertProduct(prod).then((res) => {
+      if (res && res.ok) {
+        if (typeof window.updateCloudSyncBadge === 'function') window.updateCloudSyncBadge('live');
+        return;
+      }
+      if (res && res.blocked) return;
+      console.warn("[Supabase] upsertProduct failed, queueing offline:", res && res.error);
+      if (window.TurboOutboxQueue) {
+        window.TurboOutboxQueue.enqueue("save_products", { products: [prod] });
+      }
+      if (typeof window.updateCloudSyncBadge === 'function') {
+        window.updateCloudSyncBadge(navigator.onLine ? 'offline_queued' : 'offline');
+      }
+      if (typeof showFloatingToast === 'function') {
+        showFloatingToast("⚠️ Cloud save delayed — queued to auto-retry.", "warning", 3000);
+      }
+    }).catch((err) => {
+      console.warn("[Supabase] upsertProduct exception, queueing offline:", err);
+      if (window.TurboOutboxQueue) {
+        window.TurboOutboxQueue.enqueue("save_products", { products: [prod] });
+      }
+    });
+  } else if (typeof pushDirectToGoogleDatabase === 'function') {
+    if (directPushProductTimer) clearTimeout(directPushProductTimer);
+    directPushProductTimer = setTimeout(() => {
+      pushDirectToGoogleDatabase("save_products", { products: productsDb });
+    }, 250);
+  }
+}
+
 window.saveProductModal = function(e, andAddAnother = false) {
   if (typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser()) {
     if (typeof window.showProductBuyModal === 'function') {
@@ -18328,8 +18558,8 @@ window.saveProductModal = function(e, andAddAnother = false) {
   });
   broadcastInterTabEvent('products_saved', { products: productsDb });
 
-  // Direct Push to Google Cloud Database (< 1s)
-  pushDirectToGoogleDatabase("save_products", { products: productsDb });
+  // Push immediately to Supabase (private Broadcast ~50ms + serialized PostgreSQL upsert)
+  persistProductToSupabase(product);
 
   const stockMsg = id && oldStock !== finalStock 
     ? `Stock updated: ${oldStock} ➔ ${finalStock} ${unit}`
@@ -18380,9 +18610,7 @@ window.quickRestockProduct = function(id) {
   if (!window.recentProductMutations) window.recentProductMutations = {};
   const nowMs = Date.now();
   window.recentProductMutations[id] = nowMs;
-  if (window.SupabaseDB && window.SupabaseDB.isConfigured() && !(typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser())) {
-    window.SupabaseDB.upsertProduct(prod).catch(() => {});
-  }
+  persistProductToSupabase(prod);
   if (prod.description) {
     window.recentProductMutations[prod.description] = nowMs;
     window.recentProductMutations[prod.description.trim().toLowerCase()] = nowMs;
@@ -18420,11 +18648,13 @@ window.quickRestockProduct = function(id) {
     description: prod.description
   });
 
-  // 3. Debounced asynchronous push to Google Master Database
-  if (directPushProductTimer) clearTimeout(directPushProductTimer);
-  directPushProductTimer = setTimeout(() => {
-    pushDirectToGoogleDatabase("save_products", { products: productsDb });
-  }, 250);
+  // 3. Fallback push to Google Sheets only if Supabase is not configured
+  if (!(window.SupabaseDB && window.SupabaseDB.isConfigured())) {
+    if (directPushProductTimer) clearTimeout(directPushProductTimer);
+    directPushProductTimer = setTimeout(() => {
+      pushDirectToGoogleDatabase("save_products", { products: productsDb });
+    }, 250);
+  }
 
   showFloatingToast(`📦 Restocked! Added +${addQty} ${unit} to "${prod.description}". New Total: ${newStock} ${unit}`, "success");
   sendStockTelegramReport(prod, `1-Click Inward Restock (+${addQty} ${unit})`, currentStock, newStock);
@@ -18453,9 +18683,7 @@ window.adjustProductStock = function(id, delta) {
   if (!window.recentProductMutations) window.recentProductMutations = {};
   const nowMs = Date.now();
   window.recentProductMutations[id] = nowMs;
-  if (window.SupabaseDB && window.SupabaseDB.isConfigured() && !(typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser())) {
-    window.SupabaseDB.upsertProduct(prod).catch(() => {});
-  }
+  persistProductToSupabase(prod);
   if (prod.description) {
     window.recentProductMutations[prod.description] = nowMs;
     window.recentProductMutations[prod.description.trim().toLowerCase()] = nowMs;
@@ -18493,10 +18721,12 @@ window.adjustProductStock = function(id, delta) {
     description: prod.description
   });
 
-  // 3. Debounced asynchronous push & Telegram alerts (1500ms debounce prevents accidental clicks from spamming database)
+  // 3. Debounced Telegram alerts (and GAS fallback only if Supabase is not configured)
   if (directPushProductTimer) clearTimeout(directPushProductTimer);
   directPushProductTimer = setTimeout(() => {
-    pushDirectToGoogleDatabase("save_products", { products: productsDb });
+    if (!(window.SupabaseDB && window.SupabaseDB.isConfigured())) {
+      pushDirectToGoogleDatabase("save_products", { products: productsDb });
+    }
     const finalDelta = prod.stock - current;
     if (finalDelta !== 0 && typeof sendStockTelegramReport === 'function') {
       const actionText = finalDelta > 0 ? `Stock Adjusted (+${finalDelta})` : `Stock Adjusted (${finalDelta})`;
@@ -18550,9 +18780,7 @@ window.setProductStockDirect = function(id, explicitStockVal) {
 
   try { localStorage.setItem("products", JSON.stringify(productsDb)); } catch (e) {}
   if (window.AaryanDB && window.AaryanDB.isReady) AaryanDB.saveAllProducts(productsDb);
-  if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.SupabaseDB.upsertProduct(prod).catch(() => {});
-  }
+  persistProductToSupabase(prod);
 
   if (typeof updateProductDomRowFast === 'function') {
     updateProductDomRowFast(prod.id, newStock, prod.status);
@@ -18611,11 +18839,8 @@ window.updateProductDiscountInline = function(id, newDiscount) {
   localStorage.setItem("products", JSON.stringify(productsDb));
   if (window.AaryanDB && window.AaryanDB.isReady) AaryanDB.saveAllProducts(productsDb);
 
-  // Debounced push to Google Sheets
-  if (directPushProductTimer) clearTimeout(directPushProductTimer);
-  directPushProductTimer = setTimeout(() => {
-    pushDirectToGoogleDatabase("save_products", { products: productsDb });
-  }, 250);
+  // Instant Supabase Broadcast + serialized PostgreSQL upsert (GAS fallback when unconfigured)
+  persistProductToSupabase(prod);
 
   // Instant cross-browser broadcast (<15ms)
   broadcastInterTabEvent('PRODUCT_PRICE_CHANGED', {
@@ -18675,11 +18900,8 @@ window.updateProductPriceAfterDiscountInline = function(id, newPrice) {
   localStorage.setItem("products", JSON.stringify(productsDb));
   if (window.AaryanDB && window.AaryanDB.isReady) AaryanDB.saveAllProducts(productsDb);
 
-  // Debounced push to Google Sheets
-  if (directPushProductTimer) clearTimeout(directPushProductTimer);
-  directPushProductTimer = setTimeout(() => {
-    pushDirectToGoogleDatabase("save_products", { products: productsDb });
-  }, 250);
+  // Instant Supabase Broadcast + serialized PostgreSQL upsert (GAS fallback when unconfigured)
+  persistProductToSupabase(prod);
 
   broadcastInterTabEvent('PRODUCT_PRICE_CHANGED', {
     productId: prod.id,
@@ -18754,7 +18976,7 @@ function updateProductDomRowFast(productId, newStock, newStatus) {
   }
 
   if (qtyEl.tagName === 'INPUT') {
-    qtyEl.value = stockNum;
+    if (document.activeElement !== qtyEl) qtyEl.value = stockNum;
   } else {
     qtyEl.textContent = stockNum;
   }
@@ -21483,6 +21705,9 @@ window.initSupabaseAuthListener = function() {
     const displayName = user.user_metadata?.full_name || user.user_metadata?.name || user.email.split("@")[0];
     if (authCheck && authCheck.authorized) {
       window.verifyAndAuthorizeUser(authCheck.email, displayName);
+      if (typeof window.initSupabaseRealtimeStream === 'function') {
+        window.initSupabaseRealtimeStream();
+      }
       if (typeof window.SupabaseDB.initRealtimeSubscription === 'function') {
         window.SupabaseDB.initRealtimeSubscription();
       }

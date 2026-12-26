@@ -17,6 +17,16 @@
 
   let client = null;
   let realtimeChannel = null;
+  let realtimeStatus = "idle";
+  let realtimeReconnectTimer = null;
+  let realtimeReconnectAttempts = 0;
+  let realtimeHasSubscribed = false;
+  let realtimeInitPromise = null;
+  const REALTIME_TOPIC = "aaryan_aqua_live_sync";
+  const MAX_BROADCAST_BYTES = 100000;
+  const CLIENT_ID = "dev_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+  let writeSeq = 0;
+  const writeQueues = new Map();
   const realtimeListeners = new Set();
   const inFlightReads = new Map();
   let partiesListCache = null;
@@ -27,6 +37,55 @@
   const AUTH_CACHE_TTL_MS = 60000;
   let requestTokens = 60;
   let lastTokenRefill = Date.now();
+
+  function makeWriteMeta() {
+    writeSeq += 1;
+    return {
+      clientId: CLIENT_ID,
+      seq: writeSeq,
+      writeId: `${CLIENT_ID}:${writeSeq}:${Date.now().toString(36)}`,
+      updatedAt: new Date().toISOString()
+    };
+  }
+
+  // Per-record serialized write queue with coalescing so rapid clicks (e.g. 20 -> 21 -> 22 -> 23)
+  // always persist strictly in order and never let a stale HTTP request overwrite newer state.
+  function enqueueWrite(key, worker) {
+    let state = writeQueues.get(key);
+    if (!state) {
+      state = { running: false, pending: null };
+      writeQueues.set(key, state);
+    }
+    return new Promise((resolve) => {
+      if (state.pending) {
+        state.pending.resolvers.push(resolve);
+        state.pending.worker = worker;
+      } else {
+        state.pending = { worker, resolvers: [resolve] };
+      }
+      if (!state.running) {
+        const drain = async () => {
+          state.running = true;
+          while (state.pending) {
+            const job = state.pending;
+            state.pending = null;
+            let result;
+            try {
+              result = await job.worker();
+            } catch (err) {
+              result = { ok: false, error: err };
+            }
+            for (const r of job.resolvers) {
+              try { r(result); } catch (_) {}
+            }
+          }
+          state.running = false;
+          if (!state.pending) writeQueues.delete(key);
+        };
+        drain();
+      }
+    });
+  }
 
   function invalidatePartiesCache() {
     partiesListCache = null;
@@ -179,6 +238,31 @@
       return initClient();
     },
 
+    getClientId() {
+      return CLIENT_ID;
+    },
+
+    getRealtimeStatus() {
+      return realtimeStatus;
+    },
+
+    isRealtimeSubscribed() {
+      return realtimeStatus === "SUBSCRIBED" && Boolean(realtimeChannel);
+    },
+
+    getPendingWriteCount() {
+      let count = 0;
+      writeQueues.forEach(s => {
+        if (s.running) count += 1;
+        if (s.pending) count += 1;
+      });
+      return count;
+    },
+
+    hasPendingWrite(key) {
+      return writeQueues.has(key);
+    },
+
     // --- SUPABASE AUTH (Option A: Authenticated JWT Sessions + RLS) ---
     async getSession() {
       const sb = initClient();
@@ -241,7 +325,14 @@
       const sb = initClient();
       if (!sb || !sb.auth || typeof sb.auth.onAuthStateChange !== "function") return null;
       return sb.auth.onAuthStateChange((event, session) => {
-        if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") {
+        if (event === "TOKEN_REFRESHED" && session?.access_token) {
+          if (sb.realtime && typeof sb.realtime.setAuth === "function") {
+            Promise.resolve(sb.realtime.setAuth(session.access_token)).catch(() => {});
+          }
+          if (realtimeListeners.size > 0 && realtimeStatus !== "SUBSCRIBED") {
+            this.initRealtimeSubscription();
+          }
+        } else if (event === "SIGNED_IN") {
           if (realtimeListeners.size > 0) this.initRealtimeSubscription();
         } else if (event === "SIGNED_OUT") {
           invalidateAuthCache();
@@ -338,11 +429,11 @@
     },
     async upsertInvoice(inv) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
-      if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
       if (!sb || !inv || !inv.id) return { ok: false, error: "not_configured" };
 
       const safeInv = sanitizePayload(inv);
+      const meta = makeWriteMeta();
       const row = {
         id: String(safeInv.id),
         invoice_no: String(safeInv.invoiceNo || safeInv.invoice_no || safeInv.id),
@@ -367,15 +458,27 @@
         destination: String(safeInv.destination || ""),
         raw_data: safeInv,
         is_deleted: Boolean(safeInv.isDeleted || safeInv._deleted),
-        updated_at: new Date().toISOString()
+        updated_at: meta.updatedAt
       };
 
-      const { data, error } = await sb.from("invoices").upsert(row, { onConflict: "id" });
-      if (error) {
-        console.error("[Supabase] Upsert invoice failed:", error);
-        return { ok: false, error };
-      }
-      return { ok: true, data };
+      // Optimistic low-latency broadcast (~30-100ms across devices)
+      this.broadcastMutation({
+        table: "invoices",
+        eventType: row.is_deleted ? "DELETE" : "UPSERT",
+        id: row.id,
+        newRow: row,
+        ...meta
+      });
+
+      return enqueueWrite(`invoice:${row.id}`, async () => {
+        if (!checkRateLimit()) return { ok: false, throttled: true };
+        const { data, error } = await sb.from("invoices").upsert(row, { onConflict: "id" });
+        if (error) {
+          console.error("[Supabase] Upsert invoice failed:", error);
+          return { ok: false, error };
+        }
+        return { ok: true, data, updatedAt: meta.updatedAt };
+      });
     },
 
     async bulkUpsertInvoices(invoices) {
@@ -432,6 +535,7 @@
         return null;
       });
       if (batchErr) return { ok: false, error: batchErr };
+      this.broadcastMutation({ table: "invoices", eventType: "BULK_SYNC", count: rows.length, ...makeWriteMeta() });
       return { ok: true, count: rows.length };
     },
 
@@ -558,29 +662,39 @@
 
       const rawId = String(idOrInvoiceNo).trim();
       const clean = rawId.replace(/^#/, '');
-      try {
-        const filter = `id.eq.${quotePgVal(rawId)},id.eq.${quotePgVal(clean)},invoice_no.eq.${quotePgVal(rawId)},invoice_no.eq.${quotePgVal(clean)}`;
-        const upRes = await sb.from("invoices")
-          .update({ is_deleted: true, updated_at: new Date().toISOString() })
-          .or(filter);
-        if (upRes && upRes.error) {
-          console.error("[Supabase] deleteInvoice update error:", upRes.error);
-          return { ok: false, error: upRes.error };
-        }
+      const meta = makeWriteMeta();
+      this.broadcastMutation({
+        table: "invoices",
+        eventType: "DELETE",
+        id: rawId,
+        oldRow: { id: rawId, invoice_no: clean },
+        ...meta
+      });
+      return enqueueWrite(`invoice:${clean || rawId}`, async () => {
+        try {
+          const filter = `id.eq.${quotePgVal(rawId)},id.eq.${quotePgVal(clean)},invoice_no.eq.${quotePgVal(rawId)},invoice_no.eq.${quotePgVal(clean)}`;
+          const upRes = await sb.from("invoices")
+            .update({ is_deleted: true, updated_at: meta.updatedAt })
+            .or(filter);
+          if (upRes && upRes.error) {
+            console.error("[Supabase] deleteInvoice update error:", upRes.error);
+            return { ok: false, error: upRes.error };
+          }
 
-        const delRes = await sb.from("invoices")
-          .delete()
-          .or(filter);
-        if (delRes && delRes.error) {
-          console.error("[Supabase] deleteInvoice delete error:", delRes.error);
-          return { ok: false, error: delRes.error };
-        }
+          const delRes = await sb.from("invoices")
+            .delete()
+            .or(filter);
+          if (delRes && delRes.error) {
+            console.error("[Supabase] deleteInvoice delete error:", delRes.error);
+            return { ok: false, error: delRes.error };
+          }
 
-        return { ok: true };
-      } catch (err) {
-        console.error("[Supabase] Delete invoice error:", err);
-        return { ok: false, error: err };
-      }
+          return { ok: true };
+        } catch (err) {
+          console.error("[Supabase] Delete invoice error:", err);
+          return { ok: false, error: err };
+        }
+      });
     },
 
     async clearAllInvoices() {
@@ -593,6 +707,7 @@
         if (upRes && upRes.error) return { ok: false, error: upRes.error };
         const delRes = await sb.from("invoices").delete().neq("id", "___nonexistent___");
         if (delRes && delRes.error) return { ok: false, error: delRes.error };
+        this.broadcastMutation({ table: "invoices", eventType: "BULK_SYNC", cleared: true, ...makeWriteMeta() });
         return { ok: true };
       } catch (err) {
         console.error("[Supabase] Clear all invoices error:", err);
@@ -603,11 +718,11 @@
     // --- PRODUCTS ---
     async upsertProduct(p) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
-      if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
       if (!sb || !p || !p.id) return { ok: false, error: "not_configured" };
 
       const sp = sanitizePayload(p);
+      const meta = makeWriteMeta();
       const row = {
         id: String(sp.id),
         description: String(sp.description || ""),
@@ -620,13 +735,29 @@
         stock: Number(sp.stock || 0),
         total_value: Number(sp.totalValue !== undefined ? sp.totalValue : ((sp.stock || 0) * (sp.price !== undefined ? sp.price : (sp.rate || 0)))),
         status: String(sp.status || "In Stock"),
+        barcode: String(sp.barcode || ""),
         is_deleted: Boolean(sp.isDeleted || sp._deleted),
-        updated_at: new Date().toISOString()
+        updated_at: meta.updatedAt
       };
 
-      const { data, error } = await sb.from("products").upsert(row, { onConflict: "id" });
-      if (error) return { ok: false, error };
-      return { ok: true, data };
+      // Optimistic low-latency broadcast (~30-100ms across devices, e.g. stock 20 -> 21)
+      this.broadcastMutation({
+        table: "products",
+        eventType: row.is_deleted ? "DELETE" : "UPSERT",
+        id: row.id,
+        newRow: row,
+        ...meta
+      });
+
+      return enqueueWrite(`product:${row.id}`, async () => {
+        if (!checkRateLimit()) return { ok: false, throttled: true };
+        const { data, error } = await sb.from("products").upsert(row, { onConflict: "id" });
+        if (error) {
+          console.error("[Supabase] Upsert product failed:", error);
+          return { ok: false, error };
+        }
+        return { ok: true, data, updatedAt: meta.updatedAt };
+      });
     },
 
     async saveAllProducts(products) {
@@ -635,6 +766,7 @@
       const sb = initClient();
       if (!sb || !Array.isArray(products) || products.length === 0) return { ok: false };
       const safeProducts = sanitizePayload(products);
+      const nowIso = new Date().toISOString();
       const rows = safeProducts.map(p => ({
         id: String(p.id),
         description: String(p.description || ""),
@@ -647,8 +779,9 @@
         stock: Number(p.stock || 0),
         total_value: Number(p.totalValue !== undefined ? p.totalValue : ((p.stock || 0) * (p.price !== undefined ? p.price : (p.rate || 0)))),
         status: String(p.status || "In Stock"),
+        barcode: String(p.barcode || ""),
         is_deleted: Boolean(p.isDeleted || p._deleted),
-        updated_at: new Date().toISOString()
+        updated_at: nowIso
       }));
       const batchErr = await runBatchesInParallel(rows, 100, 3, async (chunk) => {
         const { error } = await sb.from("products").upsert(chunk, { onConflict: "id" });
@@ -659,6 +792,7 @@
         return null;
       });
       if (batchErr) return { ok: false, error: batchErr };
+      this.broadcastMutation({ table: "products", eventType: "BULK_SYNC", count: rows.length, ...makeWriteMeta() });
       return { ok: true, count: rows.length };
     },
 
@@ -705,16 +839,27 @@
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
       if (!sb || !id) return { ok: false };
-      try {
-        const upRes = await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).eq("id", String(id));
-        if (upRes && upRes.error) return { ok: false, error: upRes.error };
-        const delRes = await sb.from("products").delete().eq("id", String(id));
-        if (delRes && delRes.error) return { ok: false, error: delRes.error };
-        return { ok: true };
-      } catch (err) {
-        console.error("[Supabase] deleteProduct error:", err);
-        return { ok: false, error: err };
-      }
+      const targetId = String(id);
+      const meta = makeWriteMeta();
+      this.broadcastMutation({
+        table: "products",
+        eventType: "DELETE",
+        id: targetId,
+        oldRow: { id: targetId },
+        ...meta
+      });
+      return enqueueWrite(`product:${targetId}`, async () => {
+        try {
+          const upRes = await sb.from("products").update({ is_deleted: true, updated_at: meta.updatedAt }).eq("id", targetId);
+          if (upRes && upRes.error) return { ok: false, error: upRes.error };
+          const delRes = await sb.from("products").delete().eq("id", targetId);
+          if (delRes && delRes.error) return { ok: false, error: delRes.error };
+          return { ok: true };
+        } catch (err) {
+          console.error("[Supabase] deleteProduct error:", err);
+          return { ok: false, error: err };
+        }
+      });
     },
 
     async clearAllProducts() {
@@ -726,6 +871,7 @@
         if (upRes && upRes.error) return { ok: false, error: upRes.error };
         const delRes = await sb.from("products").delete().neq("id", "___nonexistent___");
         if (delRes && delRes.error) return { ok: false, error: delRes.error };
+        this.broadcastMutation({ table: "products", eventType: "BULK_SYNC", cleared: true, ...makeWriteMeta() });
         return { ok: true };
       } catch (err) {
         console.error("[Supabase] clearAllProducts error:", err);
@@ -736,10 +882,10 @@
     // --- CUSTOMERS & PARTIES ---
     async upsertCustomer(c) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
-      if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
       if (!sb || !c || !c.id) return { ok: false, error: "not_configured" };
       const sc = sanitizePayload(c);
+      const meta = makeWriteMeta();
 
       const row = {
         id: String(sc.id),
@@ -750,44 +896,62 @@
         gstin: String(sc.gstin || ""),
         balance: Number(sc.balance || 0),
         is_deleted: Boolean(sc.isDeleted || sc._deleted),
-        updated_at: new Date().toISOString()
+        updated_at: meta.updatedAt
       };
 
-      // Run customers table upsert and settings.parties_list sync in parallel to halve latency
-      const syncPartiesList = async () => {
-        try {
-          let list = (partiesListCache && (Date.now() - partiesListCacheAt) < PARTIES_CACHE_TTL_MS)
-            ? partiesListCache.slice()
-            : null;
-          if (!list) {
-            const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-            list = (pData && Array.isArray(pData.value)) ? pData.value : [];
-          }
-          const idx = list.findIndex(p => p && (String(p.id) === String(sc.id) || String(p.name) === String(sc.name)));
-          if (idx >= 0) {
-            list[idx] = Object.assign({}, list[idx], sc);
-          } else {
-            list.push(sc);
-          }
-          partiesListCache = list;
-          partiesListCacheAt = Date.now();
-          await sb.from("settings").upsert({
-            key: "parties_list",
-            value: list,
-            updated_at: new Date().toISOString()
-          }, { onConflict: "key" });
-        } catch (err) {
-          invalidatePartiesCache();
-          console.warn("[Supabase] sync parties_list on upsertCustomer error:", err);
-        }
-      };
+      this.broadcastMutation({
+        table: "customers",
+        eventType: row.is_deleted ? "DELETE" : "UPSERT",
+        id: row.id,
+        newRow: {
+          ...row,
+          company: String(sc.company || sc.name || ""),
+          customer_type: String(sc.type || "receiver"),
+          city: String(sc.city || ""),
+          state: String(sc.state || "Andhra Pradesh"),
+          state_code: String(sc.stateCode || "37")
+        },
+        ...meta
+      });
 
-      const [custRes] = await Promise.all([
-        sb.from("customers").upsert(row, { onConflict: "id" }),
-        syncPartiesList()
-      ]);
-      if (custRes.error) return { ok: false, error: custRes.error };
-      return { ok: true, data: custRes.data };
+      return enqueueWrite(`customer:${row.id}`, async () => {
+        if (!checkRateLimit()) return { ok: false, throttled: true };
+        // Run customers table upsert and settings.parties_list sync in parallel to halve latency
+        const syncPartiesList = async () => {
+          try {
+            let list = (partiesListCache && (Date.now() - partiesListCacheAt) < PARTIES_CACHE_TTL_MS)
+              ? partiesListCache.slice()
+              : null;
+            if (!list) {
+              const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+              list = (pData && Array.isArray(pData.value)) ? pData.value : [];
+            }
+            const idx = list.findIndex(p => p && (String(p.id) === String(sc.id) || String(p.name) === String(sc.name)));
+            if (idx >= 0) {
+              list[idx] = Object.assign({}, list[idx], sc);
+            } else {
+              list.push(sc);
+            }
+            partiesListCache = list;
+            partiesListCacheAt = Date.now();
+            await sb.from("settings").upsert({
+              key: "parties_list",
+              value: list,
+              updated_at: meta.updatedAt
+            }, { onConflict: "key" });
+          } catch (err) {
+            invalidatePartiesCache();
+            console.warn("[Supabase] sync parties_list on upsertCustomer error:", err);
+          }
+        };
+
+        const [custRes] = await Promise.all([
+          sb.from("customers").upsert(row, { onConflict: "id" }),
+          syncPartiesList()
+        ]);
+        if (custRes.error) return { ok: false, error: custRes.error };
+        return { ok: true, data: custRes.data, updatedAt: meta.updatedAt };
+      });
     },
 
     async saveAllCustomers(customers) {
@@ -841,6 +1005,7 @@
         })
       ]);
       if (batchErr) return { ok: false, error: batchErr };
+      this.broadcastMutation({ table: "customers", eventType: "BULK_SYNC", count: rows.length, ...makeWriteMeta() });
       return { ok: true, count: rows.length };
     },
 
@@ -923,40 +1088,50 @@
       const targetId = String(id || "").trim();
       const targetName = String(name || "").trim();
       invalidatePartiesCache();
-      try {
-        let filter = targetId ? `id.eq.${quotePgVal(targetId)}` : '';
-        if (targetName) {
-          filter = filter ? `${filter},name.eq.${quotePgVal(targetName)}` : `name.eq.${quotePgVal(targetName)}`;
-        }
-        if (filter) {
-          const upRes = await sb.from("customers").update({ is_deleted: true, updated_at: new Date().toISOString() }).or(filter);
-          if (upRes && upRes.error) return { ok: false, error: upRes.error };
-          const delRes = await sb.from("customers").delete().or(filter);
-          if (delRes && delRes.error) return { ok: false, error: delRes.error };
-        }
+      const meta = makeWriteMeta();
+      this.broadcastMutation({
+        table: "customers",
+        eventType: "DELETE",
+        id: targetId || targetName,
+        oldRow: { id: targetId || targetName, name: targetName },
+        ...meta
+      });
+      return enqueueWrite(`customer:${targetId || targetName}`, async () => {
+        try {
+          let filter = targetId ? `id.eq.${quotePgVal(targetId)}` : '';
+          if (targetName) {
+            filter = filter ? `${filter},name.eq.${quotePgVal(targetName)}` : `name.eq.${quotePgVal(targetName)}`;
+          }
+          if (filter) {
+            const upRes = await sb.from("customers").update({ is_deleted: true, updated_at: meta.updatedAt }).or(filter);
+            if (upRes && upRes.error) return { ok: false, error: upRes.error };
+            const delRes = await sb.from("customers").delete().or(filter);
+            if (delRes && delRes.error) return { ok: false, error: delRes.error };
+          }
 
-        // Also remove from settings.parties_list
-        const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-        if (pData && Array.isArray(pData.value)) {
-          const filtered = pData.value.filter(p => {
-            if (!p) return false;
-            const pId = String(p.id || '').trim();
-            const pName = String(p.name || '').trim();
-            if (targetId && (pId === targetId || pName === targetId)) return false;
-            if (targetName && (pId === targetName || pName === targetName)) return false;
-            return true;
-          });
-          await sb.from("settings").upsert({
-            key: "parties_list",
-            value: filtered,
-            updated_at: new Date().toISOString()
-          }, { onConflict: "key" });
+          // Also remove from settings.parties_list
+          const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+          if (pData && Array.isArray(pData.value)) {
+            const filtered = pData.value.filter(p => {
+              if (!p) return false;
+              const pId = String(p.id || '').trim();
+              const pName = String(p.name || '').trim();
+              if (targetId && (pId === targetId || pName === targetId)) return false;
+              if (targetName && (pId === targetName || pName === targetName)) return false;
+              return true;
+            });
+            await sb.from("settings").upsert({
+              key: "parties_list",
+              value: filtered,
+              updated_at: meta.updatedAt
+            }, { onConflict: "key" });
+          }
+          return { ok: true };
+        } catch (err) {
+          console.error("[Supabase] deleteCustomer error:", err);
+          return { ok: false, error: err };
         }
-        return { ok: true };
-      } catch (err) {
-        console.error("[Supabase] deleteCustomer error:", err);
-        return { ok: false, error: err };
-      }
+      });
     },
 
     // --- SETTINGS ---
@@ -964,16 +1139,26 @@
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
       if (!sb || !settings) return { ok: false };
-      const { error } = await sb.from("settings").upsert({
-        key: "global_settings",
-        value: settings,
-        updated_at: new Date().toISOString()
-      }, { onConflict: "key" });
-      if (error) {
-        console.error("[Supabase] saveSettings error:", error);
-        return { ok: false, error };
-      }
-      return { ok: true };
+      const meta = makeWriteMeta();
+      this.broadcastMutation({
+        table: "settings",
+        eventType: "UPSERT",
+        id: "global_settings",
+        newRow: { key: "global_settings", value: settings, updated_at: meta.updatedAt },
+        ...meta
+      });
+      return enqueueWrite("settings:global_settings", async () => {
+        const { error } = await sb.from("settings").upsert({
+          key: "global_settings",
+          value: settings,
+          updated_at: meta.updatedAt
+        }, { onConflict: "key" });
+        if (error) {
+          console.error("[Supabase] saveSettings error:", error);
+          return { ok: false, error };
+        }
+        return { ok: true, updatedAt: meta.updatedAt };
+      });
     },
 
     async fetchSettings() {
@@ -1039,7 +1224,7 @@
       }
     },
 
-    // --- REALTIME CHANGE STREAM (< 40ms Cross-Device Streaming Engine) ---
+    // --- REALTIME CHANGE STREAM (Private Broadcast ~30-100ms + Postgres WAL <400ms) ---
     onRealtimeEvent(callback) {
       if (typeof callback === 'function') {
         realtimeListeners.add(callback);
@@ -1051,61 +1236,205 @@
       realtimeListeners.delete(callback);
     },
 
-    teardownRealtimeSubscription() {
+    broadcastMutation(payload) {
+      if (isDemoActive() || !payload || typeof payload !== 'object') return false;
+      if (!realtimeChannel || realtimeStatus !== 'SUBSCRIBED') return false;
+      try {
+        let outPayload = {
+          ...payload,
+          clientId: payload.clientId || CLIENT_ID,
+          source: 'broadcast',
+          sentAt: Date.now()
+        };
+        const encoded = JSON.stringify(outPayload);
+        if (encoded.length > MAX_BROADCAST_BYTES) {
+          outPayload = {
+            table: outPayload.table,
+            eventType: 'BULK_SYNC',
+            id: outPayload.id,
+            updatedAt: outPayload.updatedAt || new Date().toISOString(),
+            clientId: outPayload.clientId,
+            seq: outPayload.seq,
+            writeId: outPayload.writeId,
+            source: 'broadcast',
+            sentAt: outPayload.sentAt
+          };
+        }
+        Promise.resolve(realtimeChannel.send({
+          type: 'broadcast',
+          event: 'db_mutation',
+          payload: outPayload
+        })).catch(() => {});
+        return true;
+      } catch (err) {
+        console.warn('[Supabase Realtime] Broadcast send note:', err);
+        return false;
+      }
+    },
+
+    _scheduleRealtimeReconnect() {
+      if (realtimeReconnectTimer || isDemoActive() || realtimeListeners.size === 0) return;
+      const delayMs = Math.min(15000, 1000 * Math.pow(2, realtimeReconnectAttempts));
+      realtimeReconnectAttempts = Math.min(realtimeReconnectAttempts + 1, 6);
+      realtimeReconnectTimer = setTimeout(() => {
+        realtimeReconnectTimer = null;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          this._scheduleRealtimeReconnect();
+          return;
+        }
+        this.teardownRealtimeSubscription(true);
+        this.initRealtimeSubscription();
+      }, delayMs);
+    },
+
+    teardownRealtimeSubscription(keepBackoff = false) {
+      if (realtimeReconnectTimer && !keepBackoff) {
+        clearTimeout(realtimeReconnectTimer);
+        realtimeReconnectTimer = null;
+      }
+      if (!keepBackoff) {
+        realtimeReconnectAttempts = 0;
+        realtimeHasSubscribed = false;
+      }
+      realtimeStatus = "idle";
       if (realtimeChannel) {
+        const ch = realtimeChannel;
+        realtimeChannel = null;
         const sb = initClient();
         try {
-          if (sb && typeof sb.removeChannel === "function") sb.removeChannel(realtimeChannel);
-          else if (typeof realtimeChannel.unsubscribe === "function") realtimeChannel.unsubscribe();
+          if (sb && typeof sb.removeChannel === "function") sb.removeChannel(ch);
+          else if (typeof ch.unsubscribe === "function") ch.unsubscribe();
         } catch (e) {}
-        realtimeChannel = null;
       }
     },
 
     async initRealtimeSubscription() {
       if (isDemoActive()) return;
       const sb = initClient();
-      if (!sb || typeof sb.channel !== 'function' || realtimeChannel) return;
+      if (!sb || typeof sb.channel !== 'function') return;
+      if (realtimeChannel && (realtimeStatus === 'SUBSCRIBED' || realtimeStatus === 'connecting')) return;
+      if (realtimeInitPromise) return realtimeInitPromise;
 
-      // Require an authenticated non-anonymous session before opening Realtime channel under RLS
-      if (sb.auth && typeof sb.auth.getSession === "function") {
-        try {
-          const { data } = await sb.auth.getSession();
-          const user = data?.session?.user;
-          if (!user || user.is_anonymous) return;
-        } catch (e) {
-          return;
+      realtimeInitPromise = (async () => {
+        // Require an authenticated non-anonymous session before opening private Realtime channel
+        let accessToken = null;
+        if (sb.auth && typeof sb.auth.getSession === "function") {
+          try {
+            const { data } = await sb.auth.getSession();
+            const session = data?.session;
+            const user = session?.user;
+            if (!user || user.is_anonymous) return;
+            accessToken = session?.access_token || null;
+          } catch (e) {
+            return;
+          }
         }
-      }
-      if (realtimeChannel) return;
+        if (realtimeChannel && (realtimeStatus === 'SUBSCRIBED' || realtimeStatus === 'connecting')) return;
 
-      try {
-        realtimeChannel = sb.channel('public_live_data_stream')
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'invoices' }, (payload) => {
-            this._broadcastRealtime({ table: 'invoices', eventType: payload.eventType, newRow: payload.new, oldRow: payload.old });
-          })
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, (payload) => {
-            this._broadcastRealtime({ table: 'products', eventType: payload.eventType, newRow: payload.new, oldRow: payload.old });
-          })
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, (payload) => {
-            this._broadcastRealtime({ table: 'customers', eventType: payload.eventType, newRow: payload.new, oldRow: payload.old });
-          })
-          .on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, (payload) => {
-            this._broadcastRealtime({ table: 'settings', eventType: payload.eventType, newRow: payload.new, oldRow: payload.old });
-          })
-          .subscribe((status, err) => {
-            if (status === 'SUBSCRIBED') {
-              console.log('⚡ [Supabase Realtime] Connected to low-latency PostgreSQL stream!');
-              if (typeof window !== 'undefined' && typeof window.updateCloudSyncBadge === 'function') {
-                window.updateCloudSyncBadge('live');
+        // Explicitly pass JWT to Realtime socket so private Broadcast RLS evaluates the authenticated user
+        if (accessToken && sb.realtime && typeof sb.realtime.setAuth === "function") {
+          try { await sb.realtime.setAuth(accessToken); } catch (e) {}
+        }
+
+        if (realtimeReconnectTimer) {
+          clearTimeout(realtimeReconnectTimer);
+          realtimeReconnectTimer = null;
+        }
+        if (realtimeChannel) {
+          try {
+            if (typeof sb.removeChannel === "function") sb.removeChannel(realtimeChannel);
+          } catch (e) {}
+          realtimeChannel = null;
+        }
+
+        realtimeStatus = "connecting";
+        const ch = sb.channel(REALTIME_TOPIC, {
+          config: {
+            private: true,
+            broadcast: { self: false, ack: false }
+          }
+        });
+        realtimeChannel = ch;
+
+        try {
+          ch
+            .on('broadcast', { event: 'db_mutation' }, (msg) => {
+              const p = msg && msg.payload ? msg.payload : msg;
+              if (!p || !p.table || p.clientId === CLIENT_ID) return;
+              if (p.table === 'customers' || (p.table === 'settings' && p.newRow && p.newRow.key === 'parties_list')) {
+                invalidatePartiesCache();
               }
-            } else if (status === 'CHANNEL_ERROR') {
-              console.warn('[Supabase Realtime] Channel warning:', err);
-            }
-          });
-      } catch (err) {
-        console.warn('[Supabase Realtime] Init note:', err);
-      }
+              this._broadcastRealtime({ ...p, source: 'broadcast' });
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'invoices' }, (payload) => {
+              this._broadcastRealtime({
+                table: 'invoices',
+                eventType: payload.eventType,
+                newRow: payload.new,
+                oldRow: payload.old,
+                source: 'postgres_changes'
+              });
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'products' }, (payload) => {
+              this._broadcastRealtime({
+                table: 'products',
+                eventType: payload.eventType,
+                newRow: payload.new,
+                oldRow: payload.old,
+                source: 'postgres_changes'
+              });
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'customers' }, (payload) => {
+              invalidatePartiesCache();
+              this._broadcastRealtime({
+                table: 'customers',
+                eventType: payload.eventType,
+                newRow: payload.new,
+                oldRow: payload.old,
+                source: 'postgres_changes'
+              });
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'settings' }, (payload) => {
+              if ((payload.new && payload.new.key === 'parties_list') || (payload.old && payload.old.key === 'parties_list')) {
+                invalidatePartiesCache();
+              }
+              this._broadcastRealtime({
+                table: 'settings',
+                eventType: payload.eventType,
+                newRow: payload.new,
+                oldRow: payload.old,
+                source: 'postgres_changes'
+              });
+            })
+            .subscribe((status, err) => {
+              if (realtimeChannel !== ch) return;
+              realtimeStatus = status;
+              if (status === 'SUBSCRIBED') {
+                const wasReconnect = realtimeHasSubscribed;
+                realtimeHasSubscribed = true;
+                realtimeReconnectAttempts = 0;
+                console.log(`⚡ [Supabase Realtime] Connected (${REALTIME_TOPIC}: private Broadcast + WAL stream)!`);
+                if (typeof window !== 'undefined' && typeof window.updateCloudSyncBadge === 'function') {
+                  window.updateCloudSyncBadge('live');
+                }
+                if (wasReconnect) {
+                  this._broadcastRealtime({ type: 'STATUS', status: 'RECONNECTED', source: 'system' });
+                }
+              } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+                console.warn('[Supabase Realtime] Channel status:', status, err || '');
+                this._broadcastRealtime({ type: 'STATUS', status, source: 'system' });
+                this._scheduleRealtimeReconnect();
+              }
+            });
+        } catch (err) {
+          realtimeStatus = "CHANNEL_ERROR";
+          console.warn('[Supabase Realtime] Init note:', err);
+          this._scheduleRealtimeReconnect();
+        }
+      })().finally(() => {
+        realtimeInitPromise = null;
+      });
+      return realtimeInitPromise;
     },
 
     _broadcastRealtime(eventData) {

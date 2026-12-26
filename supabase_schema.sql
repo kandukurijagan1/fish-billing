@@ -437,3 +437,58 @@ using (
 -- insert into public.authorized_users (email, role, is_active)
 -- values ('cashier@example.com', 'cashier', true)
 -- on conflict (email) do update set role = excluded.role, is_active = excluded.is_active;
+
+-- ============================================================================
+-- REALTIME PUBLICATION & PRIVATE BROADCAST AUTHORIZATION (<1s Cross-Device Sync)
+-- ============================================================================
+-- 1. Add core tables to supabase_realtime publication (idempotent)
+do $$
+declare
+  t text;
+begin
+  if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+    foreach t in array array['invoices', 'products', 'customers', 'settings'] loop
+      if not exists (
+        select 1
+        from pg_publication_tables
+        where pubname = 'supabase_realtime'
+          and schemaname = 'public'
+          and tablename = t
+      ) then
+        execute format('alter publication supabase_realtime add table public.%I', t);
+      end if;
+    end loop;
+  end if;
+end $$;
+
+-- 2. Private Broadcast channel RLS policies on realtime.messages
+-- (RLS is already enabled on realtime.messages by Supabase; do NOT alter table ownership.)
+drop policy if exists "Authorized staff receive live sync broadcasts" on realtime.messages;
+create policy "Authorized staff receive live sync broadcasts"
+on realtime.messages for select to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and realtime.topic() = 'aaryan_aqua_live_sync'
+  and realtime.messages.extension = 'broadcast'
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff send live sync broadcasts" on realtime.messages;
+create policy "Authorized staff send live sync broadcasts"
+on realtime.messages for insert to authenticated
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and realtime.topic() = 'aaryan_aqua_live_sync'
+  and realtime.messages.extension = 'broadcast'
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
