@@ -2519,17 +2519,23 @@ function fetchSupabaseBackupSnapshot() {
     };
   });
 
-  var parties = partiesFromSettings || custRows.map(function(r) {
+  var normalizedCustRows = custRows.map(function(r) {
     return {
       id: r.id,
       name: r.name || "",
+      company: r.company || r.name || "",
+      type: r.customer_type || "receiver",
       phone: r.phone || "",
       email: r.email || "",
       address: r.address || "",
+      city: r.city || "",
+      state: r.state || "Andhra Pradesh",
+      stateCode: r.state_code || "37",
       gstin: r.gstin || "",
       balance: Number(r.balance || 0)
     };
   });
+  var parties = normalizedCustRows.length > 0 ? normalizedCustRows : (partiesFromSettings || []);
 
   return {
     source: "supabase",

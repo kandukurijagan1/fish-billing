@@ -3228,19 +3228,23 @@ function broadcastInterTabEvent(type, payload = {}) {
     try { interTabChannel.postMessage(fullMsg); } catch (e) {}
   }
 
-  // 2. Global Ultra-Fast Real-Time Mesh (< 30ms)
-  if (realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      AppWireSecurity.pack(fullMsg).then(packedWire => {
-        if (realtimeMeshClient && realtimeMeshClient.connected && packedWire) {
-          realtimeMeshClient.publish(SYNC_MESH_TOPIC, packedWire, { qos: 0 });
-        }
-      }).catch(() => {
-        try {
-          realtimeMeshClient.publish(SYNC_MESH_TOPIC, JSON.stringify(fullMsg), { qos: 0 });
-        } catch (_) {}
-      });
-    } catch (e) {}
+  // 2. Legacy MQTT mesh: disabled for database records when Supabase is configured (avoids stale split-brain overwrites!)
+  const isDbMeshMsg = ['DATABASE_MUTATED', 'invoice_saved', 'products_saved', 'parties_saved', 'record_deleted', 'invoices_cleared', 'SYNC_REQUEST', 'PRODUCT_STOCK_CHANGED', 'PRODUCT_PRICE_CHANGED', 'INVOICE_STOCK_DEDUCTED'].includes(type);
+  const useSupabasePrimary = Boolean(window.SupabaseDB && typeof window.SupabaseDB.isConfigured === 'function' && window.SupabaseDB.isConfigured());
+  if (!useSupabasePrimary || !isDbMeshMsg) {
+    if (realtimeMeshClient && realtimeMeshClient.connected) {
+      try {
+        AppWireSecurity.pack(fullMsg).then(packedWire => {
+          if (realtimeMeshClient && realtimeMeshClient.connected && packedWire) {
+            realtimeMeshClient.publish(SYNC_MESH_TOPIC, packedWire, { qos: 0 });
+          }
+        }).catch(() => {
+          try {
+            realtimeMeshClient.publish(SYNC_MESH_TOPIC, JSON.stringify(fullMsg), { qos: 0 });
+          } catch (_) {}
+        });
+      } catch (e) {}
+    }
   }
 
   // 3. Local Node.js Companion (< 2ms LAN push)
@@ -3265,6 +3269,10 @@ window.publishRetainedDatabaseState = function() {
 };
 
 window.broadcastDatabaseMutation = function(extra = {}) {
+  if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
+    // Only send private Broadcast + WAL through Supabase; skip stale public MQTT full-DB dumps
+    return;
+  }
   broadcastInterTabEvent('DATABASE_MUTATED', {
     products: productsDb,
     parties: partiesDb,
@@ -4558,7 +4566,8 @@ try {
     const now = Date.now();
     if (navigator.onLine && !isSyncing && document.visibilityState === 'visible' && (now - lastPollMs) >= minInterval) {
       lastPollMs = now;
-      window.triggerDatabaseSync(false);
+      // Full authoritative reconciliation catches any missed hard DELETE or Clear All while sleeping!
+      window.triggerDatabaseSync(true);
     }
   }, 15000);
 
@@ -5108,6 +5117,10 @@ window.forcePushDatabaseToCloud = async function(btnEl) {
 };
 
 window.triggerInstantPeerTransfer = function(btnEl) {
+  if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
+    if (typeof window.triggerDatabaseSync === 'function') window.triggerDatabaseSync(true);
+    return;
+  }
   if (typeof broadcastInterTabEvent === 'function') {
     broadcastInterTabEvent('DATABASE_MUTATED', {
       products: productsDb,
@@ -6170,21 +6183,15 @@ function initializeApp() {
   } else if ((isMainAdminEarly || isStaffEarly || isUnlockedEarly) && window.SupabaseDB && typeof window.SupabaseDB.fetchInvoices === 'function') {
     window.SupabaseDB.fetchInvoices().then(res => {
       if (res && res.ok && Array.isArray(res.invoices)) {
-        let validInvs = res.invoices;
-        if (typeof window.filterOutDeletedInvoices === 'function') {
-          validInvs = window.filterOutDeletedInvoices(validInvs);
-        }
-        const hasCleared = (typeof localStorage !== "undefined" && (localStorage.getItem("database_history_cleared") === "true" || !!localStorage.getItem("database_history_cleared_at")));
-        const clearedAt = parseInt((typeof localStorage !== "undefined" ? localStorage.getItem("database_history_cleared_at") : "0") || "0", 10);
-        if (hasCleared && clearedAt > 0) {
-          validInvs = validInvs.filter(inv => {
-            const t = new Date(inv.date || inv.invoiceDate || inv.createdAt || 0).getTime();
-            return t > clearedAt;
-          });
-        }
-        invoicesDb = validInvs;
+        // Supabase PostgreSQL is authoritative — never hide live rows behind stale local tombstones!
+        invoicesDb = res.invoices;
         window.invoicesDb = invoicesDb;
-        try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch(e){}
+        try {
+          localStorage.setItem("invoices", JSON.stringify(invoicesDb));
+          localStorage.removeItem("database_history_cleared");
+          localStorage.removeItem("database_history_cleared_at");
+          localStorage.removeItem("deleted_invoice_ids");
+        } catch(e){}
         if (typeof renderHistoryTableRows === 'function') renderHistoryTableRows(invoicesDb);
         if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
         if (typeof window.renderCustomersDirectoryView === 'function') window.renderCustomersDirectoryView();
@@ -17316,7 +17323,8 @@ function renderHistoryTableRows(records) {
   if (!elements.historyInvoicesBody) return;
   elements.historyInvoicesBody.innerHTML = "";
 
-  if (typeof window.filterOutDeletedInvoices === 'function' && Array.isArray(records)) {
+  // Filter local tombstones ONLY when Supabase is not configured (Supabase is single source of truth)
+  if (!(window.SupabaseDB && window.SupabaseDB.isConfigured()) && typeof window.filterOutDeletedInvoices === 'function' && Array.isArray(records)) {
     records = window.filterOutDeletedInvoices(records);
   }
 
@@ -18284,14 +18292,14 @@ window.deleteSavedInvoice = function(identifier, skipConfirm = false) {
     if (cleanId && cleanId !== invNo) window.AaryanDB.deleteInvoice(cleanId);
   }
 
-  // 4b. Purge immediately from Supabase Cloud Database
-  if (window.SupabaseDB && typeof window.SupabaseDB.deleteInvoice === 'function') {
-    try {
-      window.SupabaseDB.deleteInvoice(invId);
-      if (invNo && invNo !== invId) window.SupabaseDB.deleteInvoice(invNo);
-      if (cleanId && cleanId !== invNo) window.SupabaseDB.deleteInvoice(cleanId);
-    } catch (sbErr) {
-      console.warn("[Supabase] Delete invoice sync note:", sbErr);
+  // 4b. Purge immediately from Supabase Cloud Database (with durable outbox fallback)
+  if (window.SupabaseDB && typeof window.SupabaseDB.deleteInvoice === 'function' && window.SupabaseDB.isConfigured()) {
+    window.persistWithOutbox(window.SupabaseDB.deleteInvoice(invId), "delete_record", { type: "invoice", id: invId, invoiceNo: invNo }, "delete invoice");
+    if (invNo && invNo !== invId) {
+      window.SupabaseDB.deleteInvoice(invNo).catch(() => {});
+    }
+    if (cleanId && cleanId !== invNo) {
+      window.SupabaseDB.deleteInvoice(cleanId).catch(() => {});
     }
   }
 
@@ -18317,24 +18325,26 @@ window.deleteSavedInvoice = function(identifier, skipConfirm = false) {
     cancelledRecord: cancEntry
   });
 
-  if (typeof realtimeMeshClient !== 'undefined' && realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      realtimeMeshClient.publish(SYNC_MESH_TOPIC, JSON.stringify({
-        type: 'record_deleted',
-        recordType: 'invoice',
-        id: invId,
-        invoiceNo: invNo,
-        aliases: aliases,
-        cancelledRecord: cancEntry,
-        senderId: typeof MY_SYNC_CLIENT_ID !== 'undefined' ? MY_SYNC_CLIENT_ID : 'peer'
-      }), { qos: 0 });
-    } catch (me) {}
-  }
+  // Only send legacy MQTT/GAS deletes when Supabase is NOT configured
+  if (!(window.SupabaseDB && window.SupabaseDB.isConfigured())) {
+    if (typeof realtimeMeshClient !== 'undefined' && realtimeMeshClient && realtimeMeshClient.connected) {
+      try {
+        realtimeMeshClient.publish(SYNC_MESH_TOPIC, JSON.stringify({
+          type: 'record_deleted',
+          recordType: 'invoice',
+          id: invId,
+          invoiceNo: invNo,
+          aliases: aliases,
+          cancelledRecord: cancEntry,
+          senderId: typeof MY_SYNC_CLIENT_ID !== 'undefined' ? MY_SYNC_CLIENT_ID : 'peer'
+        }), { qos: 0 });
+      } catch (me) {}
+    }
 
-  // 6. Push deletion to Google Cloud with candidate IDs so it matches Column 1 or JSON
-  aliases.slice(0, 4).forEach(alias => {
-    pushDirectToGoogleDatabase("delete_record", { type: "invoice", id: alias, invoiceNo: invNo });
-  });
+    aliases.slice(0, 4).forEach(alias => {
+      pushDirectToGoogleDatabase("delete_record", { type: "invoice", id: alias, invoiceNo: invNo });
+    });
+  }
 
   // Offline outbox queue fallback
   if (window.AaryanDB && typeof window.AaryanDB.enqueueOutbox === 'function') {
@@ -19408,27 +19418,25 @@ window.clearAllProductsDb = async function() {
   if (window.TurboIndexedDB) window.TurboIndexedDB.saveAllProducts([]);
   if (window.TurboDataStore) window.TurboDataStore.rebuildIndexes();
 
-  // Delete from Supabase
+  // Delete from Supabase first and verify success!
   if (window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.clearAllProducts === 'function') {
-    await window.SupabaseDB.clearAllProducts().catch(err => console.warn("[Supabase] Batch clear products note:", err));
-  } else if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    const sb = window.SupabaseDB.getClient();
-    if (sb) {
-      try {
-        await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).neq("id", "___NEVER_MATCH___");
-        await sb.from("products").delete().neq("id", "___NEVER_MATCH___");
-      } catch (err) {
-        console.warn("[Supabase] Batch delete products note:", err);
-      }
+    const clearProdRes = await window.SupabaseDB.clearAllProducts();
+    if (!clearProdRes || (!clearProdRes.ok && !clearProdRes.blocked)) {
+      showFloatingToast("❌ Could not clear products in Supabase Cloud. Please check connection.", "error", 5000);
+      if (typeof window.triggerDatabaseSync === 'function') window.triggerDatabaseSync(true);
+      return;
     }
-  }
-
-  // Push clear to Google Sheets and Cloud Server
-  if (typeof pushDirectToGoogleDatabase === 'function') {
-    pushDirectToGoogleDatabase("save_products", { products: [] });
-  }
-  if (typeof syncDatabaseToServer === 'function') {
-    syncDatabaseToServer("products", []);
+    try {
+      localStorage.removeItem("products_cleared");
+      localStorage.removeItem("deleted_product_ids");
+    } catch(e){}
+  } else {
+    if (typeof pushDirectToGoogleDatabase === 'function') {
+      pushDirectToGoogleDatabase("save_products", { products: [] });
+    }
+    if (typeof syncDatabaseToServer === 'function') {
+      syncDatabaseToServer("products", []);
+    }
   }
 
   loadProductsDatabaseTable();
@@ -19587,8 +19595,8 @@ window.savePartyModal = function(e, andAddAnother = false) {
   // Instant Cross-Browser Broadcast (< 15ms)
   broadcastInterTabEvent('parties_saved', { parties: partiesDb });
 
-  // Fallback push to Google Cloud Database
-  if (typeof pushDirectToGoogleDatabase === "function") {
+  // Only push to Google Sheets when Supabase is NOT configured
+  if (!(window.SupabaseDB && window.SupabaseDB.isConfigured()) && typeof pushDirectToGoogleDatabase === "function") {
     pushDirectToGoogleDatabase("save_parties", { parties: partiesDb });
   }
 

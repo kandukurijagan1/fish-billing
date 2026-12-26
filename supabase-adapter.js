@@ -879,15 +879,9 @@
       }
     },
 
-    // --- CUSTOMERS & PARTIES ---
-    async upsertCustomer(c) {
-      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
-      const sb = initClient();
-      if (!sb || !c || !c.id) return { ok: false, error: "not_configured" };
-      const sc = sanitizePayload(c);
-      const meta = makeWriteMeta();
-
-      const row = {
+    // --- CUSTOMERS & PARTIES (Single normalized PostgreSQL table: public.customers) ---
+    _customerToRow(sc, updatedAt, includeExtended = true) {
+      const base = {
         id: String(sc.id),
         name: String(sc.name || ""),
         phone: String(sc.phone || ""),
@@ -896,62 +890,53 @@
         gstin: String(sc.gstin || ""),
         balance: Number(sc.balance || 0),
         is_deleted: Boolean(sc.isDeleted || sc._deleted),
-        updated_at: meta.updatedAt
+        updated_at: updatedAt
       };
+      if (!includeExtended) return base;
+      return {
+        ...base,
+        company: String(sc.company || sc.name || ""),
+        customer_type: String(sc.type || sc.customer_type || "receiver"),
+        city: String(sc.city || ""),
+        state: String(sc.state || "Andhra Pradesh"),
+        state_code: String(sc.stateCode || sc.state_code || "37")
+      };
+    },
+
+    _isMissingColumnErr(err) {
+      if (!err) return false;
+      const msg = String(err.message || "").toLowerCase();
+      return err.code === "PGRST204" || err.code === "42703" || msg.includes("column") && msg.includes("does not exist");
+    },
+
+    async upsertCustomer(c) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      if (!sb || !c || !c.id) return { ok: false, error: "not_configured" };
+      const sc = sanitizePayload(c);
+      const meta = makeWriteMeta();
+      const row = this._customerToRow(sc, meta.updatedAt, true);
+      invalidatePartiesCache();
 
       this.broadcastMutation({
         table: "customers",
         eventType: row.is_deleted ? "DELETE" : "UPSERT",
         id: row.id,
-        newRow: {
-          ...row,
-          company: String(sc.company || sc.name || ""),
-          customer_type: String(sc.type || "receiver"),
-          city: String(sc.city || ""),
-          state: String(sc.state || "Andhra Pradesh"),
-          state_code: String(sc.stateCode || "37")
-        },
+        newRow: row,
         ...meta
       });
 
       return enqueueWrite(`customer:${row.id}`, async () => {
         if (!checkRateLimit()) return { ok: false, throttled: true };
-        // Run customers table upsert and settings.parties_list sync in parallel to halve latency
-        const syncPartiesList = async () => {
-          try {
-            let list = (partiesListCache && (Date.now() - partiesListCacheAt) < PARTIES_CACHE_TTL_MS)
-              ? partiesListCache.slice()
-              : null;
-            if (!list) {
-              const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-              list = (pData && Array.isArray(pData.value)) ? pData.value : [];
-            }
-            // Match strictly by ID so a Receiver and Consignee with the same name NEVER overwrite each other!
-            const idx = list.findIndex(p => p && String(p.id) === String(sc.id));
-            if (idx >= 0) {
-              list[idx] = Object.assign({}, list[idx], sc);
-            } else {
-              list.push(sc);
-            }
-            partiesListCache = list;
-            partiesListCacheAt = Date.now();
-            await sb.from("settings").upsert({
-              key: "parties_list",
-              value: list,
-              updated_at: meta.updatedAt
-            }, { onConflict: "key" });
-          } catch (err) {
-            invalidatePartiesCache();
-            console.warn("[Supabase] sync parties_list on upsertCustomer error:", err);
-          }
-        };
-
-        const [custRes] = await Promise.all([
-          sb.from("customers").upsert(row, { onConflict: "id" }),
-          syncPartiesList()
-        ]);
-        if (custRes.error) return { ok: false, error: custRes.error };
-        return { ok: true, data: custRes.data, updatedAt: meta.updatedAt };
+        let res = await sb.from("customers").upsert(row, { onConflict: "id" });
+        if (res.error && this._isMissingColumnErr(res.error)) {
+          res = await sb.from("customers").upsert(this._customerToRow(sc, meta.updatedAt, false), { onConflict: "id" });
+        }
+        if (res.error) {
+          console.error("[Supabase] upsertCustomer error:", res.error);
+          return { ok: false, error: res.error };
+        }
+        return { ok: true, data: res.data, updatedAt: meta.updatedAt };
       });
     },
 
@@ -961,66 +946,39 @@
       const sb = initClient();
       if (!sb || !Array.isArray(customers)) return { ok: false };
       const safeCustomers = sanitizePayload(customers);
+      invalidatePartiesCache();
 
-      partiesListCache = safeCustomers;
-      partiesListCacheAt = Date.now();
       if (safeCustomers.length === 0) {
-        const { error: emptyErr } = await sb.from("settings").upsert({
-          key: "parties_list",
-          value: [],
-          updated_at: new Date().toISOString()
-        }, { onConflict: "key" });
-        if (emptyErr) {
-          invalidatePartiesCache();
-          return { ok: false, error: emptyErr };
-        }
+        const upRes = await sb.from("customers").update({ is_deleted: true, updated_at: new Date().toISOString() }).not("id", "is", null);
+        if (upRes && upRes.error) return { ok: false, error: upRes.error };
+        const delRes = await sb.from("customers").delete().not("id", "is", null);
+        if (delRes && delRes.error) return { ok: false, error: delRes.error };
+        try {
+          await sb.from("settings").upsert({ key: "parties_list", value: [], updated_at: new Date().toISOString() }, { onConflict: "key" });
+        } catch (_) {}
         this.broadcastMutation({ table: "customers", eventType: "BULK_SYNC", cleared: true, count: 0, ...makeWriteMeta() });
         return { ok: true, count: 0 };
       }
-      const rows = safeCustomers.map(c => ({
-        id: String(c.id),
-        name: String(c.name || ""),
-        phone: String(c.phone || ""),
-        email: String(c.email || ""),
-        address: String(c.address || ""),
-        gstin: String(c.gstin || ""),
-        balance: Number(c.balance || 0),
-        is_deleted: Boolean(c.isDeleted || c._deleted),
-        updated_at: new Date().toISOString()
-      }));
 
-      // Save parties_list and chunked customer rows concurrently
-      const savePartiesList = async () => {
-        try {
-          const { error: listErr } = await sb.from("settings").upsert({
-            key: "parties_list",
-            value: safeCustomers,
-            updated_at: new Date().toISOString()
-          }, { onConflict: "key" });
-          if (listErr) {
-            invalidatePartiesCache();
-            console.warn("[Supabase] settings parties_list save error:", listErr);
-          }
-        } catch (err) {
-          invalidatePartiesCache();
-          console.warn("[Supabase] settings parties_list save error:", err);
+      const nowIso = new Date().toISOString();
+      let useExtended = true;
+      const batchErr = await runBatchesInParallel(safeCustomers, 100, 3, async (chunk) => {
+        const rows = chunk.map(c => this._customerToRow(c, nowIso, useExtended));
+        let { error } = await sb.from("customers").upsert(rows, { onConflict: "id" });
+        if (error && useExtended && this._isMissingColumnErr(error)) {
+          useExtended = false;
+          const baseRows = chunk.map(c => this._customerToRow(c, nowIso, false));
+          ({ error } = await sb.from("customers").upsert(baseRows, { onConflict: "id" }));
         }
-      };
-
-      const [, batchErr] = await Promise.all([
-        savePartiesList(),
-        runBatchesInParallel(rows, 100, 3, async (chunk) => {
-          const { error } = await sb.from("customers").upsert(chunk, { onConflict: "id" });
-          if (error) {
-            console.error("[Supabase] saveAllCustomers error:", error);
-            return error;
-          }
-          return null;
-        })
-      ]);
+        if (error) {
+          console.error("[Supabase] saveAllCustomers error:", error);
+          return error;
+        }
+        return null;
+      });
       if (batchErr) return { ok: false, error: batchErr };
-      this.broadcastMutation({ table: "customers", eventType: "BULK_SYNC", count: rows.length, ...makeWriteMeta() });
-      return { ok: true, count: rows.length };
+      this.broadcastMutation({ table: "customers", eventType: "BULK_SYNC", count: safeCustomers.length, ...makeWriteMeta() });
+      return { ok: true, count: safeCustomers.length };
     },
 
     async fetchCustomers(options = {}) {
@@ -1034,28 +992,7 @@
         const sb = initClient();
         if (!sb) return { ok: false, error: "not_configured" };
 
-        // Authoritative Supabase read: NEVER filter out rows using stale local deleted_party_ids tombstones
-        // (avoids split-brain where one device hides parties that still exist in PostgreSQL).
-        const filterParties = (arr) => arr.filter(Boolean);
-
-        // Use short-TTL cache when fresh
-        if (!options.since && partiesListCache && (Date.now() - partiesListCacheAt) < PARTIES_CACHE_TTL_MS) {
-          return { ok: true, customers: filterParties(partiesListCache) };
-        }
-
-        // 1. First retrieve rich parties_list from settings table (contains type, state, etc.)
-        try {
-          const { data: pData, error: pErr } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-          if (!pErr && pData && Array.isArray(pData.value)) {
-            partiesListCache = pData.value;
-            partiesListCacheAt = Date.now();
-            return { ok: true, customers: filterParties(pData.value) };
-          }
-        } catch (e) {
-          console.warn("[Supabase] parties_list fetch note:", e);
-        }
-
-        // 2. Fallback to customers table
+        // 1. Primary authoritative source: normalized public.customers table (atomic per-row updates, zero array clobbering!)
         let query = sb
           .from("customers")
           .select("*")
@@ -1067,12 +1004,21 @@
         }
 
         const { data, error } = await query;
-
         if (error) return { ok: false, error };
 
         const customers = (data || [])
           .map(row => this.rowToCustomer(row))
           .filter(Boolean);
+
+        // 2. Non-destructive legacy fallback: ONLY on full fetch when public.customers is completely empty
+        if (!options.since && customers.length === 0) {
+          try {
+            const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+            if (pData && Array.isArray(pData.value) && pData.value.length > 0) {
+              return { ok: true, customers: pData.value.filter(Boolean) };
+            }
+          } catch (e) {}
+        }
 
         return { ok: true, customers };
       });
@@ -1108,31 +1054,26 @@
             if (delRes && delRes.error) return { ok: false, error: delRes.error };
           }
 
-          // Also remove ONLY the matching row from settings.parties_list
-          const { data: pData, error: pReadErr } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-          if (pReadErr) return { ok: false, error: pReadErr };
-          if (pData && Array.isArray(pData.value)) {
-            const filtered = pData.value.filter(p => {
-              if (!p) return false;
-              const pId = String(p.id || '').trim();
-              const pName = String(p.name || '').trim();
-              if (matchByIdOnly) {
-                return pId !== targetId;
+          // Clean ONLY the matching ID from legacy settings.parties_list if present (so fallback never resurrects it)
+          try {
+            const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+            if (pData && Array.isArray(pData.value) && pData.value.length > 0) {
+              const filtered = pData.value.filter(p => {
+                if (!p) return false;
+                return matchByIdOnly
+                  ? String(p.id || "").trim() !== targetId
+                  : String(p.name || "").trim() !== targetName;
+              });
+              if (filtered.length !== pData.value.length) {
+                await sb.from("settings").upsert({
+                  key: "parties_list",
+                  value: filtered,
+                  updated_at: meta.updatedAt
+                }, { onConflict: "key" });
               }
-              return pName !== targetName;
-            });
-            partiesListCache = filtered;
-            partiesListCacheAt = Date.now();
-            const { error: pUpErr } = await sb.from("settings").upsert({
-              key: "parties_list",
-              value: filtered,
-              updated_at: meta.updatedAt
-            }, { onConflict: "key" });
-            if (pUpErr) {
-              invalidatePartiesCache();
-              return { ok: false, error: pUpErr };
             }
-          }
+          } catch (_) {}
+
           return { ok: true };
         } catch (err) {
           console.error("[Supabase] deleteCustomer error:", err);
