@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.58.0-all-mobile-cards';
+const CACHE_NAME = 'aaryan-aqua-v5.59.0-auto-pair-party';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
