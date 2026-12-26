@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.38.0-new-gas-url';
+const CACHE_NAME = 'aaryan-aqua-v5.39.0-cust-count-fix';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

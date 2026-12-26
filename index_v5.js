@@ -17337,10 +17337,16 @@ function renderHistoryTableRows(records) {
         return invName === curName || invName.includes(curName) || curName.includes(invName);
       });
     }
+    if (elements && elements.historyCount) {
+      elements.historyCount.textContent = String((records || []).length);
+    }
   }
 
   if (!records || records.length === 0) {
     const isSearching = elements.searchHistoryInput && elements.searchHistoryInput.value.trim().length > 0;
+    const custEmptyNote = isCustUser
+      ? `No invoices billed to "${escapeHtml(sessionStorage.getItem("current_user_name") || "this customer")}". Set Role to Full Access Client in Settings to view all store bills.`
+      : (isSearching ? 'No matching invoices found.' : 'No invoices found.');
     if (!isSearching && !window.isInitialSyncDone) {
       elements.historyInvoicesBody.innerHTML = `
         <tr>
@@ -17358,7 +17364,7 @@ function renderHistoryTableRows(records) {
         <tr>
           <td colspan="7" class="text-center text-muted" style="padding: 32px; font-weight: 500;">
             <i class="fa-solid fa-file-invoice" style="font-size: 24px; color: #cbd5e1; display: block; margin-bottom: 8px;"></i>
-            ${isSearching ? 'No matching invoices found.' : 'No invoices found.'}
+            ${custEmptyNote}
           </td>
         </tr>
       `;
