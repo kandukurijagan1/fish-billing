@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.96.0-auth-lock-fix';
+const CACHE_NAME = 'aaryan-aqua-v5.97.0-strict-reload-auth';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
