@@ -585,6 +585,122 @@
       });
     },
 
+    // --- ATOMIC FINANCIAL & VERIFICATION RPCs (Migration 001 v2) ---
+    _isMissingRpcErr(err) {
+      if (!err) return false;
+      const msg = String(err.message || "").toLowerCase();
+      return err.code === "PGRST202" || err.code === "42883" || (msg.includes("could not find the function") || (msg.includes("function") && msg.includes("does not exist")));
+    },
+
+    async nextInvoiceNumber(series = "GST", pad = 4) {
+      if (isDemoActive()) return { ok: false, isDemo: true };
+      const sb = initClient();
+      if (!sb || typeof sb.rpc !== "function") return { ok: false, rpcMissing: true };
+      try {
+        const { data, error } = await sb.rpc("next_invoice_number", { p_series: String(series || "GST"), p_pad: Number(pad) || 4 });
+        if (error) {
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, error };
+          return { ok: false, error };
+        }
+        return { ok: true, invoiceNo: data };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
+    async createInvoiceAtomic(inv, idempotencyKey = null) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      if (!sb || typeof sb.rpc !== "function" || !inv) return { ok: false, rpcMissing: true };
+      const safeInv = sanitizePayload(inv);
+      const idemKey = idempotencyKey || `create:${safeInv.id || Date.now()}`;
+      try {
+        const { data, error } = await sb.rpc("create_invoice_atomic", {
+          p_invoice: safeInv,
+          p_idempotency_key: String(idemKey)
+        });
+        if (error) {
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, error };
+          console.error("[Supabase] createInvoiceAtomic error:", error);
+          return { ok: false, error };
+        }
+        if (data && data.ok) {
+          this.broadcastMutation({
+            table: "invoices",
+            eventType: "UPSERT",
+            id: data.invoice_id || safeInv.id,
+            newRow: { ...this._invoiceToRow({ ...safeInv, invoiceNo: data.invoice_no || safeInv.invoiceNo, verificationToken: data.verification_token }, new Date().toISOString()) },
+            ...makeWriteMeta()
+          });
+          return { ok: true, data };
+        }
+        return { ok: false, error: { message: "Unexpected RPC response" } };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
+    async recordInvoicePaymentAtomic(invoiceId, amount, mode = "UPI / QR", idempotencyKey = null) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      if (!sb || typeof sb.rpc !== "function" || !invoiceId) return { ok: false, rpcMissing: true };
+      const amt = Number(amount);
+      if (!isFinite(amt) || amt <= 0) {
+        return { ok: false, error: { code: "22023", message: "Payment amount must be greater than zero" } };
+      }
+      const idemKey = idempotencyKey || `pay:${invoiceId}:${Math.round(amt * 100)}:${Date.now().toString(36)}`;
+      try {
+        const { data, error } = await sb.rpc("record_invoice_payment_atomic", {
+          p_invoice_id: String(invoiceId),
+          p_amount: amt,
+          p_mode: String(mode || "UPI / QR"),
+          p_idempotency_key: String(idemKey)
+        });
+        if (error) {
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, error };
+          console.error("[Supabase] recordInvoicePaymentAtomic error:", error);
+          return { ok: false, error };
+        }
+        if (data && data.ok) {
+          this.broadcastMutation({
+            table: "invoices",
+            eventType: "UPSERT",
+            id: data.invoice_id || invoiceId,
+            newRow: {
+              id: data.invoice_id || invoiceId,
+              paid_amount: data.paid_amount,
+              balance_due: data.balance_due,
+              payment_status: data.payment_status,
+              payment_mode: mode
+            },
+            ...makeWriteMeta()
+          });
+          return { ok: true, data };
+        }
+        return { ok: false, error: { message: "Unexpected RPC response" } };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
+    async verifyInvoiceToken(token) {
+      const sb = initClient();
+      const cleanToken = String(token || "").trim();
+      if (!sb || typeof sb.rpc !== "function" || cleanToken.length < 16) {
+        return { ok: false, verified: false };
+      }
+      try {
+        const { data, error } = await sb.rpc("verify_invoice_token", { p_token: cleanToken });
+        if (error) {
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, verified: false, error };
+          return { ok: false, verified: false, error };
+        }
+        return data || { ok: false, verified: false };
+      } catch (err) {
+        return { ok: false, verified: false, error: err };
+      }
+    },
+
     async bulkUpsertInvoices(invoices) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       if (!checkRateLimit()) return { ok: false, throttled: true };

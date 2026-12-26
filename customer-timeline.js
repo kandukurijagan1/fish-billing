@@ -231,7 +231,11 @@
       try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
     }
     if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-      try { window.SupabaseDB.upsertInvoice(inv); } catch (e) {}
+      if (typeof window.persistPaymentWithRpcFallback === "function") {
+        try { window.persistPaymentWithRpcFallback(inv, appliedAmt, mode, newEntry.id); } catch (e) {}
+      } else {
+        try { window.SupabaseDB.upsertInvoice(inv); } catch (e) {}
+      }
     }
     if (typeof syncDatabaseToServer === "function") {
       try { syncDatabaseToServer("invoices", inv); } catch (e) {}
