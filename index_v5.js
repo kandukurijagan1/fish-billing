@@ -5,6 +5,15 @@
   try {
     if (typeof window === 'undefined' || !window.location) return;
     const hash = window.location.hash || '';
+    const search = window.location.search || '';
+    // Capture OAuth callback intent BEFORE Supabase or replaceState strips hash/code from URL!
+    if (hash.includes('access_token=') || hash.includes('refresh_token=') || search.includes('code=')) {
+      window._wasOAuthCallback = true;
+      try {
+        sessionStorage.setItem('oauth_login_pending', 'true');
+        localStorage.removeItem('explicitly_logged_out');
+      } catch (_) {}
+    }
     const isSupabaseAuthHash = hash.includes('refresh_token=') || hash.includes('provider_token=') || hash.includes('type=magiclink') || hash.includes('type=recovery');
     if (hash.includes('access_token=') && !isSupabaseAuthHash) {
       const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.substring(1) : hash);
@@ -21064,7 +21073,7 @@ window.triggerUserLogout = async function(shouldBroadcast = true, reason = "logo
   // 2. Purge ALL auth & cached business records so next user / reload cannot open stale session or data!
   try { sessionStorage.clear(); } catch (_) {}
   [
-    "app_authenticated", "aaryan_auth_session", "is_demo_mode",
+    "app_authenticated", "aaryan_auth_session", "is_demo_mode", "oauth_login_pending",
     "last_logged_in_email", "last_logged_in_name", "authenticated_user_email",
     "last_active_time", "remember_me", "saved_username", "manual_locked",
     "session_timed_out", "invoices", "invoices_db", "products", "products_db",
@@ -21988,6 +21997,16 @@ window.verifyAndAuthorizeUser = async function(email, displayName) {
   const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(matchedUser.role, isMainAdmin) : (isMainAdmin ? "super_admin" : (matchedUser.role && matchedUser.role !== "super_admin" ? matchedUser.role : "customer"));
   const name = displayName || matchedUser.name || (isMainAdmin ? "Jagan Kandukuri" : normEmail.split("@")[0]);
 
+  // Also verify login flags are cleared on successful explicit authorization
+  try {
+    localStorage.removeItem("oauth_login_pending");
+    sessionStorage.removeItem("oauth_login_pending");
+    localStorage.removeItem("explicitly_logged_out");
+    localStorage.removeItem("app_locked");
+    localStorage.removeItem("manual_locked");
+    localStorage.removeItem("session_timed_out");
+  } catch (_) {}
+
   // Store persistent session
   if (typeof window.savePersistentAuthSession === 'function') {
     window.savePersistentAuthSession({
@@ -22064,6 +22083,7 @@ window.initSupabaseAuthListener = function() {
 
   const isOAuthCallbackUrl = () => {
     try {
+      if (window._wasOAuthCallback) return true;
       const h = String(window.location.hash || "");
       const s = String(window.location.search || "");
       return h.includes("access_token=") || h.includes("refresh_token=") || s.includes("code=");
@@ -22077,8 +22097,17 @@ window.initSupabaseAuthListener = function() {
     if (!user || !user.email || user.is_anonymous) return;
 
     const oauthCallback = isOAuthCallbackUrl();
-    if (oauthCallback) {
-      try { localStorage.removeItem("explicitly_logged_out"); } catch (_) {}
+    const loginPending = oauthCallback ||
+      localStorage.getItem("oauth_login_pending") === "true" ||
+      sessionStorage.getItem("oauth_login_pending") === "true";
+
+    if (loginPending || eventName === "SIGNED_IN") {
+      // Clear pending/logout flags on an explicit sign-in or fresh OAuth redirect (even after hash was stripped!)
+      try {
+        localStorage.removeItem("oauth_login_pending");
+        sessionStorage.removeItem("oauth_login_pending");
+      } catch (_) {}
+      window._wasOAuthCallback = false;
     }
 
     const isExplicitLogout = localStorage.getItem("explicitly_logged_out") === "true";
@@ -22086,12 +22115,23 @@ window.initSupabaseAuthListener = function() {
     const isTimedOutNow = localStorage.getItem("session_timed_out") === "true" || sessionStorage.getItem("session_timed_out") === "true";
     const isManuallyLocked = sessionStorage.getItem("manual_locked") === "true" || localStorage.getItem("manual_locked") === "true";
 
-    // NEVER silently reopen after logout, lock, or inactivity timeout!
-    if (!oauthCallback && (isExplicitLogout || isAppLockedNow || isTimedOutNow || isManuallyLocked)) {
+    // Block silent reopen on plain reload after logout/lock/timeout — NEVER block an explicit fresh login!
+    if (!loginPending && (isExplicitLogout || isAppLockedNow || isTimedOutNow || isManuallyLocked)) {
       if (isExplicitLogout && window.SupabaseDB && typeof window.SupabaseDB.signOut === 'function') {
         window.SupabaseDB.signOut().catch(() => {});
       }
       return;
+    }
+
+    if (loginPending) {
+      try {
+        localStorage.removeItem("explicitly_logged_out");
+        localStorage.removeItem("app_locked");
+        localStorage.removeItem("manual_locked");
+        localStorage.removeItem("session_timed_out");
+        sessionStorage.removeItem("manual_locked");
+        sessionStorage.removeItem("session_timed_out");
+      } catch (_) {}
     }
 
     const authCheck = await window.SupabaseDB.checkAuthorizedUser(true);
@@ -22105,7 +22145,7 @@ window.initSupabaseAuthListener = function() {
     }
 
     if (authCheck && authCheck.authorized) {
-      window.verifyAndAuthorizeUser(authCheck.email, displayName);
+      await window.verifyAndAuthorizeUser(authCheck.email, displayName);
       if (typeof window.initSupabaseRealtimeStream === 'function') {
         window.initSupabaseRealtimeStream();
       }
@@ -22115,8 +22155,8 @@ window.initSupabaseAuthListener = function() {
       if (typeof triggerDatabaseSync === 'function') {
         triggerDatabaseSync(true);
       }
-    } else if (eventName === "SIGNED_IN" && oauthCallback && typeof window.loginAsFreeViewer === 'function') {
-      // Only open View-Only Demo Mode on an explicit fresh Google sign-in — never silently for suspended/logged-out reloads!
+    } else if (loginPending && typeof window.loginAsFreeViewer === 'function') {
+      // Allow unknown Google accounts into View-Only Demo Mode on an explicit sign-in!
       window.loginAsFreeViewer({ email: normEmail, name: displayName });
     } else if (!isOwner && !isLocked && sessionStorage.getItem("session_authenticated") === "true") {
       // User lost authorization in Supabase allowlist (suspended or removed)
@@ -22138,13 +22178,25 @@ window.initSupabaseAuthListener = function() {
 
   if (typeof window.SupabaseDB.getSession === 'function') {
     window.SupabaseDB.getSession().then(res => {
-      if (res && res.session) syncSupabaseSession(res.session, "INITIAL_SESSION").catch(() => {});
+      if (res && res.session) {
+        syncSupabaseSession(res.session, "INITIAL_SESSION").catch(() => {});
+      } else {
+        try {
+          localStorage.removeItem("oauth_login_pending");
+          sessionStorage.removeItem("oauth_login_pending");
+        } catch (_) {}
+      }
     }).catch(() => {});
   }
 };
 
 window.handleGoogleCredentialResponse = function(response) {
   if (!response || !response.credential) return;
+  try {
+    localStorage.setItem("oauth_login_pending", "true");
+    sessionStorage.setItem("oauth_login_pending", "true");
+    localStorage.removeItem("explicitly_logged_out");
+  } catch (_) {}
   if (window.SupabaseDB && typeof window.SupabaseDB.signInWithGoogleIdToken === 'function') {
     window.SupabaseDB.signInWithGoogleIdToken(response.credential).catch(err => {
       console.warn("Supabase Google ID token sign-in skipped:", err);
@@ -22169,7 +22221,11 @@ window.getGoogleOAuthRedirectUri = function() {
 };
 
 window.triggerDirectGoogleAuth = async function() {
-  try { localStorage.removeItem("explicitly_logged_out"); } catch (_) {}
+  try {
+    localStorage.setItem("oauth_login_pending", "true");
+    sessionStorage.setItem("oauth_login_pending", "true");
+    localStorage.removeItem("explicitly_logged_out");
+  } catch (_) {}
   const errBlock = document.getElementById("login-error-message");
   if (errBlock) errBlock.classList.add("hidden");
 
