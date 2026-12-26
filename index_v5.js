@@ -13462,17 +13462,16 @@ let invoiceModalAutoRemaining = 3;
 window.openQuickRecordPayment = function() {
   if (typeof switchTab === "function") switchTab("history");
   setTimeout(() => {
+    const searchEl = document.getElementById("search-history-input");
+    if (searchEl) searchEl.value = "";
+    const typeSel = document.getElementById("filter-history-type");
+    if (typeSel) typeSel.value = "invoice";
     const statusSel = document.getElementById("filter-history-status");
     if (statusSel) {
-      const targetOpt = Array.from(statusSel.options || []).find(o => /outstanding/i.test(o.value) || /unpaid|partial|pending/i.test(o.value));
-      if (targetOpt) {
-        statusSel.value = targetOpt.value;
-        statusSel.dispatchEvent(new Event("change", { bubbles: true }));
-      }
+      statusSel.value = "Outstanding";
+      statusSel.dispatchEvent(new Event("change", { bubbles: true }));
     }
     if (typeof filterInvoicesByStatus === "function") filterInvoicesByStatus();
-    else if (typeof loadInvoicesHistoryTable === "function") loadInvoicesHistoryTable();
-    const searchEl = document.getElementById("search-history-input");
     if (searchEl) searchEl.focus();
   }, 60);
 };
@@ -17580,7 +17579,20 @@ window.filterInvoicesByStatus = async function() {
     });
   }
 
-  if (statusFilter !== "all") {
+  if (statusFilter === "Outstanding") {
+    filtered = filtered.filter(inv => {
+      if (!inv) return false;
+      if (inv.is_deleted === true || inv.isDeleted === true) return false;
+      const rawStatus = String(inv.status || inv.paymentStatus || inv.details?.status || inv.details?.paymentStatus || "");
+      if (/cancel/i.test(rawStatus)) return false;
+      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
+      if (isEst) return false;
+      const payInfo = getInvoicePaidAndBalance(inv);
+      const bal = Number(payInfo?.balance ?? 0);
+      if (!isFinite(bal) || bal <= 0) return false;
+      return payInfo.status === "Unpaid" || payInfo.status === "Partial";
+    });
+  } else if (statusFilter !== "all") {
     filtered = filtered.filter(inv => {
       const payInfo = getInvoicePaidAndBalance(inv);
       return payInfo.status === statusFilter;
