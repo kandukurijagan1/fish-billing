@@ -6813,12 +6813,7 @@ function initializeApp() {
   } catch (e) {}
 
   if (canStayUnlocked) {
-    unlockSystemSilently(false);
-    const roleToApply = (typeof window.getCurrentResolvedRole === 'function') ? window.getCurrentResolvedRole() : (sessionStorage.getItem("current_user_role") || "admin");
-    if (typeof window.applyRolePermissions === 'function') {
-      window.applyRolePermissions(roleToApply);
-    }
-    // Verify real Supabase Auth JWT session exists (prevents stale localStorage from bypassing login!)
+    // STRICT: Only unlock immediately if a real Supabase session is already confirmed; otherwise verify JWT first.
     if (!isDemoSession && window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.getSession === 'function') {
       window.SupabaseDB.getSession().then(res => {
         const sbUser = res && res.session && res.session.user;
@@ -6831,8 +6826,18 @@ function initializeApp() {
         if (candidateEmail && sbEmail !== candidateEmail) {
           console.warn("[AUTH] Session email mismatch on reload. Requiring login.");
           if (typeof window.triggerUserLogout === 'function') window.triggerUserLogout(false, "session_expired");
+          return;
         }
+        unlockSystemSilently(false);
+        const roleToApply = (typeof window.getCurrentResolvedRole === 'function') ? window.getCurrentResolvedRole() : (sessionStorage.getItem("current_user_role") || "admin");
+        if (typeof window.applyRolePermissions === 'function') window.applyRolePermissions(roleToApply);
       }).catch(() => {});
+    } else {
+      unlockSystemSilently(false);
+      const roleToApply = (typeof window.getCurrentResolvedRole === 'function') ? window.getCurrentResolvedRole() : (sessionStorage.getItem("current_user_role") || "admin");
+      if (typeof window.applyRolePermissions === 'function') {
+        window.applyRolePermissions(roleToApply);
+      }
     }
   } else {
     // STRICT LOCKOUT: System must remain securely locked behind authentication overlay!
