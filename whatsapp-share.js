@@ -416,10 +416,12 @@
       }
     };
 
-    // Prepare PDF + Drive/Supabase link before enabling WhatsApp link button (prevents race condition)
-    if (!cachedPdfUrl && typeof window.generateInvoicePdfBlob === "function") {
-      setOpenWaState("preparing");
-      setStatus("Preparing Invoice PDF...", "");
+    // Prepare PDF + Drive/Supabase link (prevents race condition & ensures navigator.share runs on user tap)
+    if (typeof window.generateInvoicePdfBlob === "function") {
+      if (!cachedPdfUrl) {
+        setOpenWaState("preparing");
+        setStatus("Preparing Invoice PDF...", "");
+      }
       ensurePdfBlob(details).then((res) => {
         if (res.blob) cachedBlob = res.blob;
         if (res.filename) cachedFilename = res.filename;
@@ -427,13 +429,15 @@
           cachedPdfUrl = res.pdfUrl;
           setOpenWaState("ready");
           setStatus("Invoice link ready.", "ok");
-        } else {
+        } else if (!cachedPdfUrl) {
           setOpenWaState("no-link");
           setStatus("Unable to upload invoice. Use Share PDF, Download PDF, or Send Message Without Invoice Link.", "err");
         }
       }).catch(() => {
-        setOpenWaState("no-link");
-        setStatus("Unable to upload invoice. Use Share PDF, Download PDF, or Send Message Without Invoice Link.", "err");
+        if (!cachedPdfUrl) {
+          setOpenWaState("no-link");
+          setStatus("Unable to upload invoice. Use Share PDF, Download PDF, or Send Message Without Invoice Link.", "err");
+        }
       });
     } else if (!cachedPdfUrl) {
       setOpenWaState("no-link");
