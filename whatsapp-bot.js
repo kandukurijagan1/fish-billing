@@ -1,5 +1,6 @@
 const express = require('express');
 const cors = require('cors');
+const crypto = require('crypto');
 const fs = require('fs');
 const { Client, LocalAuth, MessageMedia } = require('whatsapp-web.js');
 const qrcode = require('qrcode');
@@ -101,6 +102,54 @@ if (!fs.existsSync(dataDir)) {
   try { fs.mkdirSync(dataDir, { recursive: true }); } catch (e) {}
 }
 
+// Companion API Authentication Token (CSPRNG; fail closed on all privileged companion routes)
+const tokenFilePath = path.join(dataDir, '.companion_token');
+function loadCompanionApiToken() {
+  if (process.env.COMPANION_API_TOKEN && String(process.env.COMPANION_API_TOKEN).trim().length >= 16) {
+    return String(process.env.COMPANION_API_TOKEN).trim();
+  }
+  try {
+    if (fs.existsSync(tokenFilePath)) {
+      const existing = fs.readFileSync(tokenFilePath, 'utf8').trim();
+      if (existing.length >= 32) return existing;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    fs.writeFileSync(tokenFilePath, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch (e) {
+    return crypto.randomBytes(32).toString('hex');
+  }
+}
+const COMPANION_API_TOKEN = loadCompanionApiToken();
+
+function extractCompanionToken(req) {
+  const authHeader = String(req.headers.authorization || '').trim();
+  if (authHeader.toLowerCase().startsWith('bearer ')) return authHeader.slice(7).trim();
+  const hdrToken = String(req.headers['x-companion-token'] || '').trim();
+  if (hdrToken) return hdrToken;
+  return '';
+}
+
+function hasValidCompanionToken(req) {
+  const supplied = extractCompanionToken(req);
+  if (!supplied || supplied.length !== COMPANION_API_TOKEN.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(supplied, 'utf8'), Buffer.from(COMPANION_API_TOKEN, 'utf8'));
+  } catch (_) {
+    return false;
+  }
+}
+
+function requireCompanionAuth(req, res, next) {
+  if (!hasValidCompanionToken(req)) {
+    return res.status(401).json({
+      ok: false,
+      error: 'Unauthorized: Valid companion API token required (Authorization: Bearer <token> or X-Companion-Token).'
+    });
+  }
+  next();
+}
+
 const authPath = path.join(__dirname, 'data', '.wwebjs_auth');
 const logsPath = path.join(__dirname, 'data', 'whatsapp_logs.json');
 const invoicesPath = path.join(__dirname, 'data', 'invoices.json');
@@ -147,10 +196,16 @@ function broadcastStatus() {
     }
   }
 
-  // Publish to EMQX MQTT cloud mesh with retain: true for instant live sync on Netlify
+  // SECURITY (SEC-03): NEVER transmit QR codes, pairing codes, or phone numbers over public MQTT!
   if (mqttBridgeClient && mqttBridgeClient.connected) {
     try {
-      mqttBridgeClient.publish(WA_STATUS_TOPIC, payload, { qos: 0, retain: true });
+      const publicStatus = JSON.stringify({
+        status: currentStatus.status,
+        isReady: currentStatus.status === 'CONNECTED',
+        lastHeartbeat: Date.now(),
+        timestamp: Date.now()
+      });
+      mqttBridgeClient.publish(WA_STATUS_TOPIC, publicStatus, { qos: 0, retain: true });
     } catch (e) {
       console.warn('MQTT broadcast status error:', e.message);
     }
@@ -1116,10 +1171,19 @@ async function initClient(options = {}) {
 
 // API Routes
 app.get('/api/whatsapp/status', (req, res) => {
-  res.json(getStatus());
+  const st = getStatus();
+  if (hasValidCompanionToken(req)) {
+    return res.json(st);
+  }
+  // Unauthenticated callers receive minimal non-sensitive status only (no QR, pairingCode, or phone!)
+  res.json({
+    status: st.status,
+    isReady: st.status === 'CONNECTED',
+    timestamp: Date.now()
+  });
 });
 
-app.get('/api/whatsapp/events', (req, res) => {
+app.get('/api/whatsapp/events', requireCompanionAuth, (req, res) => {
   const origin = req.headers.origin;
   const corsOrigin = isAllowedCorsOrigin(origin) ? (origin || '*') : ALLOWED_ORIGINS[0];
   res.writeHead(200, {
@@ -1137,19 +1201,19 @@ app.get('/api/whatsapp/events', (req, res) => {
   });
 });
 
-app.post('/api/whatsapp/connect', async (req, res) => {
+app.post('/api/whatsapp/connect', requireCompanionAuth, async (req, res) => {
   const forceClean = req.body?.forceClean || false;
   initClient({ forceClean });
   res.json({ ok: true, message: 'Initialization started', ...getStatus() });
 });
 
-app.post('/api/whatsapp/refresh-qr', async (req, res) => {
+app.post('/api/whatsapp/refresh-qr', requireCompanionAuth, async (req, res) => {
   console.log('🔄 Refreshing WhatsApp QR Code...');
   initClient({ forceClean: false });
   res.json({ ok: true, message: 'Refreshing QR code', ...getStatus() });
 });
 
-app.post('/api/whatsapp/pair-code', async (req, res) => {
+app.post('/api/whatsapp/pair-code', requireCompanionAuth, async (req, res) => {
   const { phone } = req.body || {};
   if (!phone) return res.status(400).json({ ok: false, error: 'Phone number required' });
   try {
@@ -1163,18 +1227,18 @@ app.post('/api/whatsapp/pair-code', async (req, res) => {
   }
 });
 
-app.post('/api/whatsapp/disconnect', async (req, res) => {
+app.post('/api/whatsapp/disconnect', requireCompanionAuth, async (req, res) => {
   await handleDisconnect();
   res.json({ ok: true });
 });
 
-app.post('/api/whatsapp/restart', async (req, res) => {
+app.post('/api/whatsapp/restart', requireCompanionAuth, async (req, res) => {
   console.log('🔄 Restarting WhatsApp Bot engine with session preserved...');
   initClient({ forceRestart: true });
   res.json({ ok: true, message: 'Restarting WhatsApp engine with session preserved' });
 });
 
-app.post('/api/whatsapp/send-message', async (req, res) => {
+app.post('/api/whatsapp/send-message', requireCompanionAuth, async (req, res) => {
   const { phone, text } = req.body || {};
   if (status !== 'CONNECTED' || !client) {
     return res.status(503).json({ ok: false, error: 'WhatsApp Bot not connected' });
@@ -1191,7 +1255,7 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
   }
 });
 
-app.post('/api/whatsapp/send-invoice', async (req, res) => {
+app.post('/api/whatsapp/send-invoice', requireCompanionAuth, async (req, res) => {
   const { phone, text, filename, pdfBase64, pdfUrl, caption } = req.body || {};
   if (status !== 'CONNECTED' || !client) {
     return res.status(503).json({ ok: false, error: 'WhatsApp Bot not connected' });
@@ -1250,11 +1314,11 @@ app.post('/api/whatsapp/send-invoice', async (req, res) => {
   res.status(500).json({ ok: false, error: lastErr ? lastErr.message : 'Failed to send WhatsApp invoice' });
 });
 
-app.get('/api/whatsapp/activity', (req, res) => {
+app.get('/api/whatsapp/activity', requireCompanionAuth, (req, res) => {
   res.json(activityLogs);
 });
 
-app.get('/api/whatsapp/debug-inspect', async (req, res) => {
+app.get('/api/whatsapp/debug-inspect', requireCompanionAuth, async (req, res) => {
   if (process.env.NODE_ENV === 'production') {
     return res.status(403).json({ ok: false, error: 'Debug endpoint disabled in production' });
   }
@@ -1332,7 +1396,7 @@ function safeWriteJsonFile(filePath, data) {
   fs.renameSync(tmpPath, filePath);
 }
 
-app.get('/api/sync/events', (req, res) => {
+app.get('/api/sync/events', requireCompanionAuth, (req, res) => {
   const origin = req.headers.origin;
   const corsOrigin = isAllowedCorsOrigin(origin) ? (origin || '*') : ALLOWED_ORIGINS[0];
   res.setHeader('Content-Type', 'text/event-stream');
@@ -1350,7 +1414,7 @@ app.get('/api/sync/events', (req, res) => {
   });
 });
 
-app.get('/api/sync/state', (req, res) => {
+app.get('/api/sync/state', requireCompanionAuth, (req, res) => {
   try {
     const invoices = safeReadJsonFile(invoicesPath, []);
     const products = safeReadJsonFile(productsPath, []);
@@ -1362,7 +1426,7 @@ app.get('/api/sync/state', (req, res) => {
   }
 });
 
-app.post('/api/sync/push', (req, res) => {
+app.post('/api/sync/push', requireCompanionAuth, (req, res) => {
   const { action, type, payload, senderId } = req.body || {};
   try {
     if (action === 'save_invoice' && payload?.invoice && typeof payload.invoice === 'object') {

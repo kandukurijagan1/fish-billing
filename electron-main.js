@@ -93,6 +93,8 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      sandbox: true,
+      webSecurity: true,
       preload: path.join(__dirname, 'preload.js')
     }
   });
@@ -120,6 +122,17 @@ function createWindow() {
     mainWindow.show();
   });
 
+  // Restrict main window navigation strictly to local app bundle (never arbitrary remote origins)
+  mainWindow.webContents.on('will-navigate', (event, targetUrl) => {
+    if (!String(targetUrl || '').startsWith('file://')) {
+      event.preventDefault();
+      try {
+        const parsed = new URL(targetUrl);
+        if (['https:', 'http:'].includes(parsed.protocol)) shell.openExternal(parsed.toString());
+      } catch (_) {}
+    }
+  });
+
   // Open external links safely in user's default browser (allow Google OAuth child window)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (isGoogleAccountsUrl(url)) {
@@ -131,7 +144,9 @@ function createWindow() {
           autoHideMenuBar: true,
           webPreferences: {
             nodeIntegration: false,
-            contextIsolation: true
+            contextIsolation: true,
+            sandbox: true,
+            webSecurity: true
           }
         }
       };
@@ -443,7 +458,9 @@ ipcMain.handle('start-google-oauth', async (event) => {
       title: "Sign in with Google - Aaryan Aqua Needs",
       webPreferences: {
         nodeIntegration: false,
-        contextIsolation: true
+        contextIsolation: true,
+        sandbox: true,
+        webSecurity: true
       }
     });
 
