@@ -608,21 +608,50 @@
       }
     },
 
+    _makeStableIdempotencyKey(prefix = "op") {
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+        return `${prefix}:${crypto.randomUUID()}`;
+      }
+      if (typeof require === "function") {
+        try {
+          const nodeCrypto = require("crypto");
+          if (typeof nodeCrypto.randomUUID === "function") return `${prefix}:${nodeCrypto.randomUUID()}`;
+        } catch (_) {}
+      }
+      return `${prefix}:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 12)}`;
+    },
+
+    async fetchInvoicePaymentState(invoiceId) {
+      const sb = initClient();
+      if (!sb || !invoiceId) return { ok: false, error: "not_configured" };
+      try {
+        const { data, error } = await sb
+          .from("invoices")
+          .select("id, invoice_no, grand_total, paid_amount, balance_due, payment_status, updated_at")
+          .eq("id", String(invoiceId))
+          .maybeSingle();
+        if (error) return { ok: false, error };
+        return { ok: true, invoice: data || null };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
     async createInvoiceAtomic(inv, idempotencyKey = null) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
       if (!sb || typeof sb.rpc !== "function" || !inv) return { ok: false, rpcMissing: true };
       const safeInv = sanitizePayload(inv);
-      const idemKey = idempotencyKey || `create:${safeInv.id || Date.now()}`;
+      const idemKey = idempotencyKey || safeInv.idempotencyKey || (safeInv.id ? `create:${safeInv.id}` : this._makeStableIdempotencyKey("create"));
       try {
         const { data, error } = await sb.rpc("create_invoice_atomic", {
           p_invoice: safeInv,
           p_idempotency_key: String(idemKey)
         });
         if (error) {
-          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, error };
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, idempotencyKey: idemKey, error };
           console.error("[Supabase] createInvoiceAtomic error:", error);
-          return { ok: false, error };
+          return { ok: false, idempotencyKey: idemKey, error };
         }
         if (data && data.ok) {
           this.broadcastMutation({
@@ -632,11 +661,11 @@
             newRow: { ...this._invoiceToRow({ ...safeInv, invoiceNo: data.invoice_no || safeInv.invoiceNo, verificationToken: data.verification_token }, new Date().toISOString()) },
             ...makeWriteMeta()
           });
-          return { ok: true, data };
+          return { ok: true, idempotencyKey: idemKey, data };
         }
-        return { ok: false, error: { message: "Unexpected RPC response" } };
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: { message: "Unexpected RPC response" } };
       } catch (err) {
-        return { ok: false, error: err };
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: err };
       }
     },
 
@@ -648,18 +677,21 @@
       if (!isFinite(amt) || amt <= 0) {
         return { ok: false, error: { code: "22023", message: "Payment amount must be greater than zero" } };
       }
-      const idemKey = idempotencyKey || `pay:${invoiceId}:${Math.round(amt * 100)}:${Date.now().toString(36)}`;
+      // Persistent idempotency key: callers must reuse the returned key on every retry (no Date.now() regeneration!)
+      const idemKey = (idempotencyKey && String(idempotencyKey).trim())
+        ? String(idempotencyKey).trim()
+        : this._makeStableIdempotencyKey(`pay:${invoiceId}`);
       try {
         const { data, error } = await sb.rpc("record_invoice_payment_atomic", {
           p_invoice_id: String(invoiceId),
           p_amount: amt,
           p_mode: String(mode || "UPI / QR"),
-          p_idempotency_key: String(idemKey)
+          p_idempotency_key: idemKey
         });
         if (error) {
-          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, error };
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, idempotencyKey: idemKey, error };
           console.error("[Supabase] recordInvoicePaymentAtomic error:", error);
-          return { ok: false, error };
+          return { ok: false, idempotencyKey: idemKey, error };
         }
         if (data && data.ok) {
           this.broadcastMutation({
@@ -675,11 +707,11 @@
             },
             ...makeWriteMeta()
           });
-          return { ok: true, data };
+          return { ok: true, idempotencyKey: idemKey, data };
         }
-        return { ok: false, error: { message: "Unexpected RPC response" } };
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: { message: "Unexpected RPC response" } };
       } catch (err) {
-        return { ok: false, error: err };
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: err };
       }
     },
 

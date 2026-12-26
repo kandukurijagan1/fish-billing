@@ -3283,7 +3283,7 @@ function broadcastInterTabEvent(type, payload = {}) {
       const endpoint = typeof getWhatsAppApiEndpoint === 'function'
         ? getWhatsAppApiEndpoint('/api/sync/push')
         : 'http://localhost:3001/api/sync/push';
-      window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' }).then(hdrs => {
+      window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' }, endpoint).then(hdrs => {
         if (!hdrs.Authorization && !hdrs['X-Companion-Token']) return;
         fetch(endpoint, {
           method: 'POST',
@@ -13262,6 +13262,12 @@ window.saveCurrentInvoiceRecord = async function(actionType = 'save_only', btnEl
       window.ensureInvoicePaymentHistory(invoiceRecord);
     }
 
+    invoiceRecord._isEdit = existingIdx > -1;
+    invoiceRecord.idempotencyKey = invoiceRecord.idempotencyKey || `create:${invoiceRecord.id}`;
+    if (invoiceRecord.details) {
+      invoiceRecord.details.idempotencyKey = invoiceRecord.idempotencyKey;
+    }
+
     let stockDeltas = [];
     if (existingIdx > -1) {
       stockDeltas = reconcileProductInventoryStock(invoicesDb[existingIdx]?.details, currentInvoice) || [];
@@ -14702,8 +14708,41 @@ function initWhatsAppEventSource() {
   setupAdaptiveWhatsAppPolling();
 }
 
-window.getCompanionAuthHeaders = async function(extra = {}) {
+window.TRUSTED_COMPANION_ORIGINS = Array.isArray(window.TRUSTED_COMPANION_ORIGINS)
+  ? window.TRUSTED_COMPANION_ORIGINS
+  : [];
+
+window.isTrustedCompanionUrl = function(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const trimmed = rawUrl.trim();
+  // Safe same-origin relative paths (reject protocol-relative '//evil.com')
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) return true;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch (_) {
+    return false;
+  }
+  const origin = parsed.origin.toLowerCase();
+  if (typeof window !== 'undefined' && window.location && window.location.origin && origin === window.location.origin.toLowerCase()) {
+    return true;
+  }
+  const trustedLoopback = ['http://localhost:3001', 'http://127.0.0.1:3001', 'http://localhost:3000', 'http://127.0.0.1:3000'];
+  if (trustedLoopback.includes(origin)) return true;
+  // Additional external companion endpoints MUST be HTTPS and explicitly allowlisted
+  if (parsed.protocol === 'https:') {
+    const allowlist = (window.TRUSTED_COMPANION_ORIGINS || []).map(o => String(o || '').trim().replace(/\/+$/, '').toLowerCase());
+    if (allowlist.includes(origin)) return true;
+  }
+  return false;
+};
+
+window.getCompanionAuthHeaders = async function(extra = {}, targetUrl = '') {
   const headers = Object.assign({}, extra || {});
+  if (targetUrl && !window.isTrustedCompanionUrl(targetUrl)) {
+    console.warn('[Companion Security] Refusing to send auth credentials to untrusted origin:', targetUrl);
+    return headers;
+  }
   try {
     if (window.SupabaseDB && typeof window.SupabaseDB.getSession === 'function') {
       const res = await window.SupabaseDB.getSession();
@@ -14723,16 +14762,69 @@ window.getCompanionAuthHeaders = async function(extra = {}) {
   return headers;
 };
 
+function _readPendingMap(storageKey) {
+  try {
+    const raw = (typeof localStorage !== 'undefined') ? localStorage.getItem(storageKey) : null;
+    const parsed = raw ? JSON.parse(raw) : {};
+    return (parsed && typeof parsed === 'object') ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function _writePendingMap(storageKey, mapObj) {
+  try {
+    if (typeof localStorage !== 'undefined') localStorage.setItem(storageKey, JSON.stringify(mapObj));
+  } catch (_) {}
+}
+
+function _makeStableUuidKey(prefix) {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `${prefix}_${crypto.randomUUID()}`;
+  }
+  return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+}
+
+window.getOrCreatePendingPaymentKey = function(invId, paymentFingerprint) {
+  const mapKey = `${String(invId || '')}|${String(paymentFingerprint || '')}`;
+  const pending = _readPendingMap('aaryan_pending_payment_keys');
+  if (pending[mapKey]) return pending[mapKey];
+  const created = _makeStableUuidKey('pay');
+  pending[mapKey] = created;
+  _writePendingMap('aaryan_pending_payment_keys', pending);
+  return created;
+};
+
+window.clearPendingPaymentKey = function(invId, paymentFingerprint) {
+  const mapKey = `${String(invId || '')}|${String(paymentFingerprint || '')}`;
+  const pending = _readPendingMap('aaryan_pending_payment_keys');
+  if (pending[mapKey]) {
+    delete pending[mapKey];
+    _writePendingMap('aaryan_pending_payment_keys', pending);
+  }
+};
+
 window.persistInvoiceAtomicOrUpsert = function(inv) {
   if (!window.SupabaseDB || !window.SupabaseDB.isConfigured() || !inv) return;
-  const isNewAtomic = !inv._isEdit && typeof window.SupabaseDB.createInvoiceAtomic === 'function' && Array.isArray(inv.items) && inv.items.length > 0 && inv._useAtomicCreate === true;
+  const requireAtomic = window.REQUIRE_ATOMIC_FINANCIAL_RPCS === true;
+  const isNewAtomic = !inv._isEdit && !inv._syncedFromCloud && typeof window.SupabaseDB.createInvoiceAtomic === 'function' && Array.isArray(inv.items) && inv.items.length > 0;
   if (!isNewAtomic) {
+    if (requireAtomic && !inv._isEdit && Array.isArray(inv.items) && inv.items.length > 0) {
+      if (typeof showFloatingToast === 'function') showFloatingToast('⛔ Atomic invoice RPC required but unavailable.', 'error', 5000);
+      return;
+    }
     window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
     return;
   }
   const idemKey = inv.idempotencyKey || `create:${inv.id}`;
+  inv.idempotencyKey = idemKey;
   Promise.resolve(window.SupabaseDB.createInvoiceAtomic(inv, idemKey)).then(res => {
     if (res && res.ok) {
+      const pendingOps = _readPendingMap('aaryan_pending_atomic_ops');
+      if (pendingOps[idemKey]) {
+        delete pendingOps[idemKey];
+        _writePendingMap('aaryan_pending_atomic_ops', pendingOps);
+      }
       if (res.data?.verification_token) {
         inv.verificationToken = res.data.verification_token;
         inv.qrToken = res.data.verification_token;
@@ -14747,33 +14839,83 @@ window.persistInvoiceAtomicOrUpsert = function(inv) {
       }
       return;
     }
-    if (res && res.rpcMissing) {
+    if (res && res.rpcMissing && !requireAtomic) {
+      // Pre-migration compatibility ONLY (strictly disabled once REQUIRE_ATOMIC_FINANCIAL_RPCS = true)
       window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
+      return;
+    }
+    if (res && res.uncertain) {
+      // Never blindly fall back to direct upsert on uncertain outcome; retain same idempotencyKey for safe retry!
+      const pendingOps = _readPendingMap('aaryan_pending_atomic_ops');
+      pendingOps[idemKey] = { op: 'create_invoice', id: inv.id, idempotencyKey: idemKey, updatedAt: Date.now() };
+      _writePendingMap('aaryan_pending_atomic_ops', pendingOps);
+      if (typeof showFloatingToast === 'function') showFloatingToast('⏳ Invoice sync pending verification — retry uses the same safe ID to prevent duplicates.', 'warning', 5500);
       return;
     }
     const errMsg = res?.error?.message || "Database rejected invoice";
     if (typeof showFloatingToast === 'function') showFloatingToast(`⛔ Invoice rejected: ${errMsg}`, "error", 5000);
   }).catch(() => {
-    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
+    const pendingOps = _readPendingMap('aaryan_pending_atomic_ops');
+    pendingOps[idemKey] = { op: 'create_invoice', id: inv.id, idempotencyKey: idemKey, updatedAt: Date.now() };
+    _writePendingMap('aaryan_pending_atomic_ops', pendingOps);
+    if (typeof showFloatingToast === 'function') showFloatingToast('⏳ Invoice sync outcome uncertain — kept safe idempotency key for reconciliation.', 'warning', 5500);
   });
 };
 
 window.persistPaymentWithRpcFallback = function(inv, amount, mode, idemKey = null) {
   if (!window.SupabaseDB || !window.SupabaseDB.isConfigured() || !inv) return;
+  const requireAtomic = window.REQUIRE_ATOMIC_FINANCIAL_RPCS === true;
   const invId = inv.id || inv.invoiceNo;
   const payAmt = Number(amount);
+  const payMode = mode || inv.paymentMode || 'UPI / QR';
   if (typeof window.SupabaseDB.recordInvoicePaymentAtomic === 'function' && invId && isFinite(payAmt) && payAmt > 0) {
-    Promise.resolve(window.SupabaseDB.recordInvoicePaymentAtomic(invId, payAmt, mode || inv.paymentMode || 'UPI / QR', idemKey)).then(res => {
-      if (res && res.ok) return;
-      if (res && res.rpcMissing) {
+    const fingerprint = `${Math.round(payAmt * 100)}:${payMode}:${inv.paymentReference || ''}`;
+    const stableKey = (idemKey && String(idemKey).trim())
+      ? String(idemKey).trim()
+      : window.getOrCreatePendingPaymentKey(invId, fingerprint);
+
+    const handleUncertainPayment = async () => {
+      // Reconcile uncertain payment outcome directly from Supabase before retrying!
+      if (typeof window.SupabaseDB.fetchInvoicePaymentState === 'function') {
+        const rec = await window.SupabaseDB.fetchInvoicePaymentState(invId);
+        if (rec && rec.ok && rec.invoice) {
+          const remotePaid = Number(rec.invoice.paid_amount || 0);
+          const localPaid = Number(inv.paidAmount || 0);
+          if (Math.abs(remotePaid - localPaid) <= 0.01) {
+            window.clearPendingPaymentKey(invId, fingerprint);
+            return;
+          }
+        }
+      }
+      if (typeof showFloatingToast === 'function') {
+        showFloatingToast('⏳ Payment confirmation pending — keeping the same safe idempotency key for reconciliation (no duplicate charge).', 'warning', 6000);
+      }
+    };
+
+    Promise.resolve(window.SupabaseDB.recordInvoicePaymentAtomic(invId, payAmt, payMode, stableKey)).then(res => {
+      if (res && res.ok) {
+        window.clearPendingPaymentKey(invId, fingerprint);
+        return;
+      }
+      if (res && res.rpcMissing && !requireAtomic) {
+        // Pre-migration compatibility ONLY (strictly disabled once REQUIRE_ATOMIC_FINANCIAL_RPCS = true)
+        window.clearPendingPaymentKey(invId, fingerprint);
         window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+        return;
+      }
+      if (res && res.uncertain) {
+        handleUncertainPayment();
         return;
       }
       const errMsg = res?.error?.message || "Payment rejected by database";
       if (typeof showFloatingToast === 'function') showFloatingToast(`⛔ Payment rejected: ${errMsg}`, "error", 5000);
     }).catch(() => {
-      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+      handleUncertainPayment();
     });
+    return;
+  }
+  if (requireAtomic) {
+    if (typeof showFloatingToast === 'function') showFloatingToast('⛔ Atomic payment RPC required but unavailable.', 'error', 5000);
     return;
   }
   window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
@@ -14787,15 +14929,20 @@ window.verifyInvoiceTokenSecure = async function(token) {
 };
 
 function getWhatsAppApiEndpoint(path) {
+  const safePath = (typeof path === 'string' && path.startsWith('/') && !path.startsWith('//')) ? path : '/api/whatsapp/status';
   if (window.globalSettings && window.globalSettings.whatsappBotUrl && String(window.globalSettings.whatsappBotUrl).startsWith('http')) {
     const base = window.globalSettings.whatsappBotUrl.replace(/\/+$/, '');
-    return base + path;
+    const candidate = base + safePath;
+    if (window.isTrustedCompanionUrl(candidate)) {
+      return candidate;
+    }
+    console.warn('[Companion Security] Ignored untrusted whatsappBotUrl origin:', base);
   }
   // In Cloud Web App or Local Web Server, server.js reverse-proxies /api/whatsapp directly!
   if (typeof window !== 'undefined' && window.location && window.location.protocol && window.location.protocol.startsWith('http')) {
-    return path;
+    return safePath;
   }
-  return 'http://localhost:3001' + path;
+  return 'http://localhost:3001' + safePath;
 }
 
 function setupAdaptiveWhatsAppPolling() {
