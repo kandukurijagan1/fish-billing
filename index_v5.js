@@ -632,9 +632,6 @@ const TurboIndexedDB = {
     if (window.electronAPI && typeof window.electronAPI.saveFastCache === "function") {
       window.electronAPI.saveFastCache("invoices", invoicesDb).catch(() => {});
     }
-    if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-      window.SupabaseDB.upsertInvoice(inv).catch(err => console.warn("[Supabase] Auto-sync invoice error:", err));
-    }
   },
 
   async saveAllInvoices(invoices) {
@@ -875,8 +872,10 @@ const TurboOutboxQueue = {
         // NEVER discard unsynced business records — keep them durably queued until cloud confirms!
         remaining.push(item);
       } else {
-        // Optional non-blocking GAS archive mirror if configured
-        try { pushDirectToGoogleDatabaseRaw(item.action, item.payload).catch(() => {}); } catch(_) {}
+        // Optional non-blocking GAS archive mirror ONLY when Supabase is not the primary DB
+        if (!(window.SupabaseDB && window.SupabaseDB.isConfigured())) {
+          try { pushDirectToGoogleDatabaseRaw(item.action, item.payload).catch(() => {}); } catch(_) {}
+        }
       }
     }
 
@@ -885,7 +884,7 @@ const TurboOutboxQueue = {
 
     if (remaining.length === 0) {
       if (typeof window.triggerDatabaseSync === "function") {
-        window.triggerDatabaseSync(true);
+        window.triggerDatabaseSync(false);
       }
       if (typeof showFloatingToast === "function") {
         showFloatingToast("🚀 All offline bills and updates synced with Supabase Cloud DB!", "success", 3500);
@@ -928,13 +927,6 @@ window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, la
     return { ok: false, queued: true, error: err };
   });
 };
-
-// Periodic retry safety net even if navigator.onLine never toggles
-setInterval(() => {
-  if (navigator.onLine && window.TurboOutboxQueue && window.TurboOutboxQueue.getItems().length > 0 && !window.TurboOutboxQueue.isFlushing) {
-    window.TurboOutboxQueue.flush();
-  }
-}, 20000);
 
 // Warn before closing tab if any write is still unsynced!
 window.addEventListener("beforeunload", (e) => {
@@ -1346,18 +1338,20 @@ TurboDataStore.rebuildIndexes();
       if (typeof broadcastInterTabEvent === 'function') {
         broadcastInterTabEvent('invoice_cancelled', { cancelledRecord: entry });
       }
-      if (typeof realtimeMeshClient !== 'undefined' && realtimeMeshClient && realtimeMeshClient.connected) {
-        try {
-          realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/mesh_sync', JSON.stringify({
-            type: 'invoice_cancelled',
-            cancelledRecord: entry,
-            senderId: typeof MY_SYNC_CLIENT_ID !== 'undefined' ? MY_SYNC_CLIENT_ID : 'peer'
-          }), { qos: 0 });
-        } catch (me) {}
-      }
+      if (!(window.SupabaseDB && window.SupabaseDB.isConfigured())) {
+        if (typeof realtimeMeshClient !== 'undefined' && realtimeMeshClient && realtimeMeshClient.connected) {
+          try {
+            realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/mesh_sync', JSON.stringify({
+              type: 'invoice_cancelled',
+              cancelledRecord: entry,
+              senderId: typeof MY_SYNC_CLIENT_ID !== 'undefined' ? MY_SYNC_CLIENT_ID : 'peer'
+            }), { qos: 0 });
+          } catch (me) {}
+        }
 
-      if (typeof pushDirectToGoogleDatabase === 'function') {
-        pushDirectToGoogleDatabase("archive_cancelled_invoice", { cancelledRecord: entry });
+        if (typeof pushDirectToGoogleDatabase === 'function') {
+          pushDirectToGoogleDatabase("archive_cancelled_invoice", { cancelledRecord: entry });
+        }
       }
     } catch (e) {
       console.warn("archiveCancelledInvoice error:", e);
@@ -2638,6 +2632,7 @@ function processRealtimeSyncMessage(msg, source = 'mesh') {
   } else if (msg.type === 'invoices_cleared') {
     window._syncEpoch = (window._syncEpoch || 0) + 1;
     window._lastCloudSyncTimestamp = null;
+    if (window._syncCursors) window._syncCursors.invoices = null;
     invoicesDb = [];
     window.invoicesDb = [];
     window._lastInvFingerprint = '0_';
@@ -2664,6 +2659,7 @@ function processRealtimeSyncMessage(msg, source = 'mesh') {
   } else if (msg.type === 'products_cleared') {
     window._syncEpoch = (window._syncEpoch || 0) + 1;
     window._lastCloudSyncTimestamp = null;
+    if (window._syncCursors) window._syncCursors.products = null;
     productsDb = [];
     window.productsDb = [];
     window._lastProdFingerprint = '0_';
@@ -3684,10 +3680,7 @@ function deleteInvoiceFromServer(id, invoiceNo) {
   broadcastInterTabEvent('record_deleted', { recordType: 'invoice', id, invoiceNo, products: productsDb });
   if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.persistWithOutbox(window.SupabaseDB.deleteInvoice(id), "delete_record", { type: "invoice", id, invoiceNo }, "delete invoice");
-    if (invoiceNo && invoiceNo !== id) {
-      window.SupabaseDB.deleteInvoice(invoiceNo).catch(() => {});
-    }
+    window.persistWithOutbox(window.SupabaseDB.deleteInvoice(id, invoiceNo), "delete_record", { type: "invoice", id, invoiceNo }, "delete invoice");
   } else {
     pushDirectToGoogleDatabase("delete_record", { type: "invoice", id, invoiceNo });
   }
@@ -3774,41 +3767,76 @@ window.triggerDatabaseSync = async function(forceReload = false) {
     return null;
   }
 
-  if (activeSyncPromise) {
+  // Break stale hung sync lock after 15s so a stalled mobile socket can never deadlock future syncs
+  if (activeSyncPromise && (Date.now() - (window._activeSyncStartedAt || 0)) < 15000) {
     return activeSyncPromise;
   }
 
-  // ⚡ PRIMARY CLOUD ENGINE: Supabase PostgreSQL (sub-100ms sync)
+  // ⚡ PRIMARY CLOUD ENGINE: Supabase PostgreSQL (sub-100ms sync, server-cursor delta + timeout guard)
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
     isSyncing = true;
+    window._activeSyncStartedAt = Date.now();
     // Only show spinning indicator if user explicitly requested manual reload
     if (forceReload && typeof window.updateCloudSyncBadge === 'function') {
       window.updateCloudSyncBadge("syncing");
     }
 
     activeSyncPromise = (async () => {
+      const reqStartMs = Date.now();
+      const withTimeout = (promise, label, ms = 12000) => {
+        let timer = null;
+        return Promise.race([
+          Promise.resolve(promise).finally(() => { if (timer) clearTimeout(timer); }),
+          new Promise(resolve => {
+            timer = setTimeout(() => resolve({ ok: false, timeout: true, error: { message: `${label} timed out` } }), ms);
+          })
+        ]);
+      };
+      const buildSinceOpts = (cursorIso) => {
+        if (forceReload || !cursorIso || isNaN(Date.parse(cursorIso))) return {};
+        // 5-second safety overlap relative to SERVER updated_at (immune to client clock skew!)
+        return { since: new Date(Date.parse(cursorIso) - 5000).toISOString() };
+      };
+      const advanceCursor = (table, rows) => {
+        if (!Array.isArray(rows) || rows.length === 0) return;
+        window._syncCursors = window._syncCursors || { invoices: null, products: null, customers: null };
+        let maxMs = window._syncCursors[table] ? (Date.parse(window._syncCursors[table]) || 0) : 0;
+        for (let i = 0; i < rows.length; i++) {
+          const ts = Date.parse(rows[i] && (rows[i].updatedAt || rows[i].updated_at) || "");
+          if (!isNaN(ts) && ts > maxMs) maxMs = ts;
+        }
+        if (maxMs > 0) window._syncCursors[table] = new Date(maxMs).toISOString();
+      };
+
       try {
-        const hasLastTs = Boolean(window._lastCloudSyncTimestamp && !isNaN(Date.parse(window._lastCloudSyncTimestamp)));
-        // 5-second safety overlap prevents missing rows due to small device/server clock skew
-        const syncOpts = (forceReload || !hasLastTs)
-          ? {}
-          : { since: new Date(Date.parse(window._lastCloudSyncTimestamp) - 5000).toISOString() };
-        const syncStartTime = new Date().toISOString();
+        window._syncCursors = window._syncCursors || { invoices: null, products: null, customers: null };
+        const invOpts = buildSinceOpts(window._syncCursors.invoices);
+        const prodOpts = buildSinceOpts(window._syncCursors.products);
+        const custOpts = buildSinceOpts(window._syncCursors.customers);
+        const syncOpts = invOpts;
         const myEpoch = (window._syncEpoch || 0);
 
         const [invRes, prodRes, custRes, setRes, actRes] = await Promise.all([
-          window.SupabaseDB.fetchInvoices(syncOpts),
-          window.SupabaseDB.fetchProducts(syncOpts),
-          window.SupabaseDB.fetchCustomers(syncOpts),
-          window.SupabaseDB.fetchSettings(),
-          (typeof window.SupabaseDB.fetchUserActivity === 'function') ? window.SupabaseDB.fetchUserActivity() : Promise.resolve(null)
+          withTimeout(window.SupabaseDB.fetchInvoices(invOpts), "fetchInvoices"),
+          withTimeout(window.SupabaseDB.fetchProducts(prodOpts), "fetchProducts"),
+          withTimeout(window.SupabaseDB.fetchCustomers(custOpts), "fetchCustomers"),
+          withTimeout(window.SupabaseDB.fetchSettings(), "fetchSettings"),
+          (typeof window.SupabaseDB.fetchUserActivity === 'function')
+            ? withTimeout(window.SupabaseDB.fetchUserActivity(), "fetchUserActivity")
+            : Promise.resolve(null)
         ]);
+        window._lastSyncLatencyMs = Date.now() - reqStartMs;
 
         // Abort applying stale fetch results if a clear/delete happened while this sync was in flight!
         if ((window._syncEpoch || 0) !== myEpoch) {
           console.log("[Supabase] Discarding stale sync response superseded by local clear/delete.");
           return { ok: false, stale: true };
         }
+
+        // Advance server high-water cursors strictly from Postgres updated_at timestamps
+        if (invRes && invRes.ok) advanceCursor("invoices", invRes.invoices);
+        if (prodRes && prodRes.ok) advanceCursor("products", prodRes.products);
+        if (custRes && custRes.ok) advanceCursor("customers", custRes.customers);
 
         const isDemoNow = (typeof window.isDemoMode === 'function' && window.isDemoMode()) ||
                           (typeof window.isViewOnlyUser === 'function' && window.isViewOnlyUser()) ||
@@ -4028,8 +4056,10 @@ window.triggerDatabaseSync = async function(forceReload = false) {
         }
 
         if (setRes && setRes.ok && setRes.settings) {
+          const prevSettingsStr = JSON.stringify(globalSettings || {});
           globalSettings = Object.assign({}, globalSettings, setRes.settings);
           window.globalSettings = globalSettings;
+          const settingsChanged = JSON.stringify(globalSettings || {}) !== prevSettingsStr;
           try {
             localStorage.setItem("settings", JSON.stringify(globalSettings));
             if (Array.isArray(setRes.settings.authorizedUsers)) {
@@ -4039,9 +4069,21 @@ window.triggerDatabaseSync = async function(forceReload = false) {
           if (typeof window.renderUserManagerTable === 'function') {
             window.renderUserManagerTable();
           }
+          if (settingsChanged) {
+            const actTab = document.querySelector('.content-view:not(.hidden)')?.id || '';
+            const isInp = document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName);
+            if (actTab === 'view-settings' && !isInp) {
+              if (typeof loadSettingsFields === 'function') loadSettingsFields();
+              else if (typeof loadSettingsForm === 'function') loadSettingsForm();
+            }
+          }
         }
 
-        window._lastCloudSyncTimestamp = syncStartTime;
+        const anyOk = Boolean((invRes && invRes.ok) || (prodRes && prodRes.ok) || (custRes && custRes.ok) || (setRes && setRes.ok));
+        if (anyOk) {
+          window._lastCloudSyncTimestamp = new Date().toISOString();
+          window.lastSyncTimeMs = Date.now();
+        }
 
         // Silent non-blinking UI updates: only re-render if data ACTUALLY changed and user is on that view
         const activeTab = document.querySelector('.content-view:not(.hidden)')?.id || '';
@@ -4093,9 +4135,10 @@ window.triggerDatabaseSync = async function(forceReload = false) {
         }
 
         if (typeof window.updateCloudSyncBadge === "function") {
-          window.updateCloudSyncBadge("synced");
+          const outboxLen = window.TurboOutboxQueue ? window.TurboOutboxQueue.getItems().length : 0;
+          window.updateCloudSyncBadge(anyOk ? (outboxLen > 0 ? "offline_queued" : "synced") : "offline");
         }
-        return { ok: true, source: 'supabase' };
+        return { ok: anyOk, source: 'supabase', latencyMs: window._lastSyncLatencyMs || 0 };
       } catch (err) {
         console.warn("[Supabase] Direct sync error:", err);
       } finally {
@@ -4560,21 +4603,30 @@ try {
   setInterval(doPing, 180000);
 })();
 
-// Auto-sync heartbeat: refresh data from Google Cloud with smart debouncing (no congestion)
+// Unified high-speed sync scheduler:
+// - Fast server-cursor delta sync every 15s (or 45s when Realtime WebSocket is live)
+// - Authoritative full reconciliation every 90s (catches any missed hard DELETE / Clear All)
+// - Instant delta/reconnect catch-up on focus, tab wake, or network restore
 (function startAutoSyncHeartbeat() {
-  let lastPollMs = 0;
+  let lastDeltaMs = 0;
+  let lastFullMs = Date.now();
+  let lastFocusSync = 0;
   setInterval(() => {
+    if (!navigator.onLine || isSyncing || document.visibilityState !== 'visible') return;
     const isRealtimeLive = Boolean(window.SupabaseDB && typeof window.SupabaseDB.isRealtimeSubscribed === 'function' && window.SupabaseDB.isRealtimeSubscribed());
-    const minInterval = isRealtimeLive ? 30000 : 15000;
+    const deltaInterval = isRealtimeLive ? 45000 : 15000;
+    const fullInterval = 90000;
     const now = Date.now();
-    if (navigator.onLine && !isSyncing && document.visibilityState === 'visible' && (now - lastPollMs) >= minInterval) {
-      lastPollMs = now;
-      // Full authoritative reconciliation catches any missed hard DELETE or Clear All while sleeping!
+    if ((now - lastFullMs) >= fullInterval) {
+      lastFullMs = now;
+      lastDeltaMs = now;
       window.triggerDatabaseSync(true);
+    } else if ((now - lastDeltaMs) >= deltaInterval) {
+      lastDeltaMs = now;
+      window.triggerDatabaseSync(false);
     }
   }, 15000);
 
-  let lastFocusSync = 0;
   window.addEventListener('focus', () => {
     if (navigator.onLine && !isSyncing && Date.now() - lastFocusSync > 5000) {
       lastFocusSync = Date.now();
@@ -4583,12 +4635,16 @@ try {
   });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && navigator.onLine && !isSyncing && Date.now() - lastFocusSync > 2000) {
+    if (document.visibilityState === 'visible' && navigator.onLine && Date.now() - lastFocusSync > 2000) {
+      const awayMs = Date.now() - lastFocusSync;
       lastFocusSync = Date.now();
       if (window.SupabaseDB && typeof window.SupabaseDB.initRealtimeSubscription === 'function' && !window.SupabaseDB.isRealtimeSubscribed()) {
         window.SupabaseDB.initRealtimeSubscription();
       }
-      window.triggerDatabaseSync(false);
+      if (!isSyncing) {
+        // Run full reconciliation if tab was asleep >30s so missed deletes never linger
+        window.triggerDatabaseSync(awayMs > 30000);
+      }
     }
   });
 
@@ -4600,7 +4656,7 @@ try {
       window.SupabaseDB.initRealtimeSubscription();
     }
     if (!isSyncing) {
-      window.triggerDatabaseSync(false);
+      window.triggerDatabaseSync(true);
     }
   });
 })();
@@ -4641,6 +4697,7 @@ window._handleSupabaseRealtimeEvent = function(event) {
       if (event.cleared === true && table === 'invoices') {
         window._syncEpoch = (window._syncEpoch || 0) + 1;
         window._lastCloudSyncTimestamp = null;
+        if (window._syncCursors) window._syncCursors.invoices = null;
         invoicesDb = [];
         window.invoicesDb = [];
         window._lastInvFingerprint = '0_';
@@ -4667,6 +4724,7 @@ window._handleSupabaseRealtimeEvent = function(event) {
       if (event.cleared === true && table === 'products') {
         window._syncEpoch = (window._syncEpoch || 0) + 1;
         window._lastCloudSyncTimestamp = null;
+        if (window._syncCursors) window._syncCursors.products = null;
         productsDb = [];
         window.productsDb = [];
         window._lastProdFingerprint = '0_';
@@ -4690,6 +4748,7 @@ window._handleSupabaseRealtimeEvent = function(event) {
       if (event.cleared === true && table === 'customers') {
         window._syncEpoch = (window._syncEpoch || 0) + 1;
         window._lastCloudSyncTimestamp = null;
+        if (window._syncCursors) window._syncCursors.customers = null;
         partiesDb = [];
         window.partiesDb = [];
         window._lastCustFingerprint = '0_';
@@ -6465,67 +6524,8 @@ function initializeApp() {
   let lastCloudSyncPoll = 0;
   let nextStaggeredPollInterval = 2000;
 
-  async function performCloudHeartbeat(force = false) {
-    const now = Date.now();
-    const timeSinceLastWrite = now - (window._lastWriteTimestamp || 0);
-    if (timeSinceLastWrite < 15000) {
-      return; // Skip background/forced cloud poll while user is actively making changes!
-    }
-    if (force || (now - lastCloudSyncPoll >= 15000)) {
-      lastCloudSyncPoll = now;
-      nextStaggeredPollInterval = 15000;
-      try {
-        if (navigator.onLine && typeof window.triggerDatabaseSync === "function" && !isSyncing) {
-          await window.triggerDatabaseSync(false);
-        }
-      } catch (e) {}
-    }
-    if (!isSyncing && navigator.onLine && typeof window.updateRealtimePresenceHUD === 'function') {
-      window.updateRealtimePresenceHUD("live");
-    }
-  }
-
-  // Unthrottled Web Worker Heartbeat (Keeps HUD clock live and triggers 15s cloud checks even in background)
-  try {
-    const workerBlob = new Blob([
-      "setInterval(function(){ self.postMessage('tick'); }, 15000);"
-    ], { type: 'application/javascript' });
-    const syncWorker = new Worker(URL.createObjectURL(workerBlob));
-    syncWorker.onmessage = function(e) {
-      if (e.data === 'tick') {
-        performCloudHeartbeat(false);
-      }
-    };
-  } catch (workerErr) {
-    console.warn("Background worker heartbeat note, using standard interval:", workerErr);
-    setInterval(() => performCloudHeartbeat(false), 15000);
-  }
-
-  // Complementary foreground heartbeat
-  function scheduleNextCloudHeartbeat() {
-    if (multiUserSyncTimer) clearTimeout(multiUserSyncTimer);
-    multiUserSyncTimer = setTimeout(async () => {
-      await performCloudHeartbeat(false);
-      scheduleNextCloudHeartbeat();
-    }, 15000);
-  }
-  scheduleNextCloudHeartbeat();
-
-  // Sync immediately when window/tab is focused or returned to
-  window.addEventListener("focus", () => {
-    if (navigator.onLine && typeof window.triggerDatabaseSync === "function" && !isSyncing) {
-      performCloudHeartbeat(true);
-    }
-  });
-
-  // Sync immediately when tab becomes visible
-  document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible") {
-      if (navigator.onLine && typeof window.triggerDatabaseSync === "function" && !isSyncing) {
-        performCloudHeartbeat(true);
-      }
-    }
-  });
+  // Duplicate heartbeat/listeners consolidated into startAutoSyncHeartbeat() above (prevents redundant polls).
+  function performCloudHeartbeat() {}
 
   // 1. Inactivity & session timeout check on boot / reload
   const now = Date.now();
@@ -19396,6 +19396,7 @@ window.clearAllProductsDb = async function() {
     window._syncEpoch = (window._syncEpoch || 0) + 1;
     activeSyncPromise = null;
     window._lastCloudSyncTimestamp = null;
+    if (window._syncCursors) window._syncCursors.products = null;
 
     // Delete from Supabase FIRST and verify 0 rows remain!
     if (window.SupabaseDB && window.SupabaseDB.isConfigured() && typeof window.SupabaseDB.clearAllProducts === 'function') {
@@ -21647,11 +21648,9 @@ window.saveAuthorizedUsersList = function(list, skipSync = false) {
       localStorage.setItem("settings", JSON.stringify(globalSettings));
     } catch (e) {}
 
-    // Persist immediately to Supabase PostgreSQL Database!
+    // Persist immediately to Supabase PostgreSQL Database (with durable outbox fallback)!
     if (window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
-      window.SupabaseDB.saveSettings(globalSettings).catch(e => {
-        console.warn("[Supabase] Failed to save settings in saveAuthorizedUsersList:", e);
-      });
+      window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "settings");
     }
 
     if (!skipSync && typeof syncDatabaseToServer === 'function') {
@@ -21703,9 +21702,9 @@ window.updateUserLastLogin = function(email, displayName = "", role = "", isSess
       console.warn("[Supabase] recordUserLogin note:", e);
     });
   }
-  // Admins also keep global_settings.authorizedUsers synced as a legacy copy
+  // Admins also keep global_settings.authorizedUsers synced as a legacy copy (with durable outbox)
   if ((resolvedRole === 'super_admin' || resolvedRole === 'admin') && typeof globalSettings !== 'undefined' && window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
-    window.SupabaseDB.saveSettings(globalSettings).catch(() => {});
+    window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "settings");
   }
 
   if (typeof window.renderUserManagerTable === 'function') {
@@ -22441,20 +22440,8 @@ window.deleteAuthorizedUser = async function(email) {
   let list = window.getAuthorizedUsersList();
   list = list.filter(u => (u.email || "").toLowerCase().trim() !== normEmail);
 
-  // 3. Save to localStorage and update globalSettings
+  // 3. Persist once to localStorage, globalSettings & Supabase (via saveAuthorizedUsersList + outbox)
   window.saveAuthorizedUsersList(list);
-
-  // 4. Save IMMEDIATELY to Supabase DB (settings + public.authorized_users allowlist)
-  if (typeof globalSettings !== 'undefined') {
-    globalSettings.authorizedUsers = list;
-    if (window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
-      try {
-        await window.SupabaseDB.saveSettings(globalSettings);
-      } catch(err) {
-        console.warn("[Supabase] Failed to persist deleteAuthorizedUser to Supabase:", err);
-      }
-    }
-  }
   if (window.SupabaseDB && typeof window.SupabaseDB.deleteAuthorizedUserRow === 'function') {
     window.SupabaseDB.deleteAuthorizedUserRow(normEmail).catch(() => {});
   }
@@ -23944,6 +23931,7 @@ window.resetBillingDatabaseTo0001 = async function() {
     window._syncEpoch = (window._syncEpoch || 0) + 1;
     activeSyncPromise = null;
     window._lastCloudSyncTimestamp = null;
+    if (window._syncCursors) window._syncCursors.invoices = null;
 
     // 1. Delete ALL invoices from Supabase PostgreSQL FIRST and verify 0 active rows remain!
     if (window.SupabaseDB && typeof window.SupabaseDB.clearAllInvoices === 'function' && window.SupabaseDB.isConfigured()) {
@@ -25342,7 +25330,7 @@ window.restoreStoreSnapshot = function(snapshotId) {
       if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
       if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
       if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
-      if (globalSettings && typeof globalSettings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
+      if (globalSettings && typeof globalSettings === 'object') window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "settings");
     }
 
     if (typeof renderAllDashboardStats === 'function') renderAllDashboardStats();
@@ -25905,7 +25893,7 @@ window.importDataBackupJSON = function(event) {
             if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
             if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
             if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
-            if (importedSettings && typeof importedSettings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
+            if (importedSettings && typeof importedSettings === 'object') window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "settings");
           } catch(err) {
             console.warn("[Restore] Supabase sync notice:", err);
           }
@@ -27398,7 +27386,7 @@ window.executeEnterpriseImportAction = async function() {
         if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
         if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
         if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
-        if (bundle.settings && typeof bundle.settings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
+        if (bundle.settings && typeof bundle.settings === 'object') window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "settings");
       } catch(err) {
         console.warn("[Enterprise Import] Supabase sync note:", err);
       }
@@ -27498,7 +27486,7 @@ window.rollbackPreImportSnapshot = function() {
         if (productsDb.length > 0) window.SupabaseDB.saveAllProducts(productsDb).catch(console.warn);
         if (partiesDb.length > 0) window.SupabaseDB.saveAllCustomers(partiesDb).catch(console.warn);
         if (invoicesDb.length > 0) window.SupabaseDB.bulkUpsertInvoices(invoicesDb).catch(console.warn);
-        if (snap.settings && typeof snap.settings === 'object') window.SupabaseDB.saveSettings(globalSettings).catch(console.warn);
+        if (snap.settings && typeof snap.settings === 'object') window.persistWithOutbox(window.SupabaseDB.saveSettings(globalSettings), "save_settings", { settings: globalSettings }, "settings");
       } catch(err) {}
     }
 

@@ -259,6 +259,17 @@
       return count;
     },
 
+    getSyncHealth() {
+      return {
+        configured: this.isConfigured(),
+        realtimeStatus,
+        realtimeSubscribed: this.isRealtimeSubscribed(),
+        pendingWrites: this.getPendingWriteCount(),
+        inFlightReads: inFlightReads.size,
+        clientId: CLIENT_ID
+      };
+    },
+
     hasPendingWrite(key) {
       return writeQueues.has(key);
     },
@@ -464,11 +475,21 @@
     },
 
     async fetchAllData(options = {}) {
+      const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : 12000;
+      const withTimeout = (p, label) => {
+        let timer = null;
+        return Promise.race([
+          Promise.resolve(p).finally(() => { if (timer) clearTimeout(timer); }),
+          new Promise(resolve => {
+            timer = setTimeout(() => resolve({ ok: false, timeout: true, error: { message: `${label} timed out after ${timeoutMs}ms` } }), timeoutMs);
+          })
+        ]);
+      };
       const [invoicesRes, productsRes, customersRes, settingsRes] = await Promise.all([
-        this.fetchInvoices(options),
-        this.fetchProducts(options),
-        this.fetchCustomers(options),
-        this.fetchSettings()
+        withTimeout(this.fetchInvoices(options.invoicesSince ? { ...options, since: options.invoicesSince } : options), "fetchInvoices"),
+        withTimeout(this.fetchProducts(options.productsSince ? { ...options, since: options.productsSince } : options), "fetchProducts"),
+        withTimeout(this.fetchCustomers(options.customersSince ? { ...options, since: options.customersSince } : options), "fetchCustomers"),
+        withTimeout(this.fetchSettings(), "fetchSettings")
       ]);
       return { invoicesRes, productsRes, customersRes, settingsRes };
     },
@@ -1539,7 +1560,8 @@
       if (isDemoActive()) return;
       const sb = initClient();
       if (!sb || typeof sb.channel !== 'function') return;
-      if (realtimeChannel && (realtimeStatus === 'SUBSCRIBED' || realtimeStatus === 'connecting')) return;
+      if (realtimeChannel && realtimeStatus === 'SUBSCRIBED') return;
+      if (realtimeChannel && realtimeStatus === 'connecting' && realtimeInitPromise) return realtimeInitPromise;
       if (realtimeInitPromise) return realtimeInitPromise;
 
       realtimeInitPromise = (async () => {
