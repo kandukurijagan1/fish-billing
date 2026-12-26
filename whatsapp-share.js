@@ -60,6 +60,44 @@
     }
   }
 
+  function isUrlExpired(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return true;
+    try {
+      const u = new URL(rawUrl.trim());
+      const token = u.searchParams.get("token");
+      if (!token) return false;
+      const parts = token.split(".");
+      if (parts.length !== 3) return false;
+      const payloadStr = atob(parts[1].replace(/-/g, "+").replace(/_/g, "/"));
+      const payload = JSON.parse(payloadStr);
+      if (payload && typeof payload.exp === "number") {
+        // Consider expired if within 60 seconds of expiry
+        return payload.exp * 1000 <= Date.now() + 60000;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function pickPreferredPdfUrl(details) {
+    const d = (details && details.details && typeof details.details === "object") ? details.details : (details || {});
+    const candidates = [
+      details?.googleDriveUrl,
+      d?.googleDriveUrl,
+      details?.supabasePdfUrl,
+      d?.supabasePdfUrl,
+      details?.pdfUrl,
+      d?.pdfUrl,
+      details?.viewUrl,
+      d?.viewUrl
+    ];
+    for (const c of candidates) {
+      if (isSafeHttpsUrl(c) && !isUrlExpired(c)) return c.trim();
+    }
+    return "";
+  }
+
   function resolveInvoiceFields(details) {
     const d = (details && details.details && typeof details.details === "object") ? details.details : (details || {});
     const rawName = (
@@ -81,8 +119,7 @@
     const total = Number(details?.grandTotal ?? details?.total ?? d?.grandTotal ?? d?.total ?? 0) || 0;
     const paid = Number(details?.paidAmount ?? d?.paidAmount ?? 0) || 0;
     const balance = Math.max(0, Number(details?.balanceDue ?? d?.balanceDue ?? (total - paid)) || 0);
-    const pdfUrlRaw = details?.pdfUrl || d?.pdfUrl || details?.supabasePdfUrl || d?.supabasePdfUrl || details?.googleDriveUrl || d?.googleDriveUrl || details?.viewUrl || "";
-    const pdfUrl = isSafeHttpsUrl(pdfUrlRaw) ? pdfUrlRaw : "";
+    const pdfUrl = pickPreferredPdfUrl(details);
     const rawPhone = (
       details?.consignee?.phone || d?.consignee?.phone ||
       details?.buyer?.phone || d?.buyer?.phone ||
@@ -144,13 +181,17 @@
       }
       if (statusCb) statusCb("Preparing invoice PDF...");
       const res = await window.generateInvoicePdfBlob(details);
-      const url = res?.pdfUrl || details?.pdfUrl || details?.supabasePdfUrl || details?.googleDriveUrl || "";
+      const url = pickPreferredPdfUrl({
+        googleDriveUrl: res?.googleDriveUrl || details?.googleDriveUrl,
+        supabasePdfUrl: res?.supabasePdfUrl || details?.supabasePdfUrl,
+        pdfUrl: res?.pdfUrl || details?.pdfUrl
+      });
       const safeInvNo = String(details?.invoiceNo || "Invoice").replace(/[^a-zA-Z0-9_-]/g, "_");
       const filename = `Aaryan_Aqua_Invoice_${safeInvNo}.pdf`;
       return {
         blob: res?.blob || null,
         filename,
-        pdfUrl: isSafeHttpsUrl(url) ? url : ""
+        pdfUrl: url
       };
     })().finally(() => {
       inFlightUploads.delete(key);
@@ -250,11 +291,28 @@
 
     const statusEl = document.getElementById("nws-status");
     const phoneInput = document.getElementById("nws-phone-input");
+    const openWaBtn = document.getElementById("nws-open-wa-btn");
     const setStatus = (msg, kind) => {
       if (!statusEl) return;
       statusEl.style.display = msg ? "block" : "none";
       statusEl.className = "nws-status" + (kind ? " " + kind : "");
       statusEl.textContent = msg || "";
+    };
+    const setOpenWaState = (state) => {
+      if (!openWaBtn) return;
+      if (state === "preparing") {
+        openWaBtn.disabled = true;
+        openWaBtn.style.opacity = "0.7";
+        openWaBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Preparing Invoice PDF...`;
+      } else if (state === "no-link") {
+        openWaBtn.disabled = false;
+        openWaBtn.style.opacity = "1";
+        openWaBtn.innerHTML = `<i class="fa-brands fa-whatsapp"></i> Send Message Without Invoice Link`;
+      } else {
+        openWaBtn.disabled = false;
+        openWaBtn.style.opacity = "1";
+        openWaBtn.innerHTML = `<i class="fa-brands fa-whatsapp"></i> Open WhatsApp with Invoice Link`;
+      }
     };
 
     if (!f.phone) {
@@ -265,8 +323,8 @@
 
     document.getElementById("nws-close-btn").onclick = closeModal;
 
-    // Option 1: Open WhatsApp with Invoice Link (synchronous when link ready -> zero popup block!)
-    document.getElementById("nws-open-wa-btn").onclick = () => {
+    // Option 1: Open WhatsApp with Invoice Link (synchronous -> zero popup block)
+    openWaBtn.onclick = () => {
       const phone = normalizeWhatsAppPhone(phoneInput ? phoneInput.value : f.phone);
       if (!phone) {
         setStatus("Customer phone number is missing or invalid.", "err");
@@ -281,30 +339,36 @@
     };
 
     // Option 2: Native PDF File Sharing (Web Share API)
+    // Uses pre-prepared cachedBlob directly inside user gesture when available
     document.getElementById("nws-share-pdf-btn").onclick = async () => {
-      try {
-        if (!cachedBlob) {
-          const pdfRes = await ensurePdfBlob(details, (m) => setStatus(m, ""));
-          cachedBlob = pdfRes.blob;
-          cachedFilename = pdfRes.filename;
-          if (pdfRes.pdfUrl) cachedPdfUrl = pdfRes.pdfUrl;
-        }
-        if (!cachedBlob) {
-          setStatus("Unable to prepare PDF. Please try Download PDF.", "err");
-          return;
-        }
-        const file = new File([cachedBlob], cachedFilename, { type: "application/pdf" });
+      const invokeShare = async (blob, filename) => {
+        const file = new File([blob], filename, { type: "application/pdf" });
         const canShareFiles = typeof navigator !== "undefined" && typeof navigator.canShare === "function" && navigator.canShare({ files: [file] });
         if (!canShareFiles || typeof navigator.share !== "function") {
           setStatus("PDF sharing is unavailable on this device. Use Download PDF or Open WhatsApp with Invoice Link.", "err");
           return;
         }
         await navigator.share({
-          title: cachedFilename,
+          title: filename,
           text: buildInvoiceWhatsAppMessage(details, cachedPdfUrl),
           files: [file]
         });
         setStatus("Share menu closed. Review and send in WhatsApp if selected.", "ok");
+      };
+      try {
+        if (cachedBlob) {
+          await invokeShare(cachedBlob, cachedFilename);
+          return;
+        }
+        const pdfRes = await ensurePdfBlob(details, (m) => setStatus(m, ""));
+        cachedBlob = pdfRes.blob;
+        cachedFilename = pdfRes.filename;
+        if (pdfRes.pdfUrl) cachedPdfUrl = pdfRes.pdfUrl;
+        if (!cachedBlob) {
+          setStatus("Unable to prepare PDF. Please try Download PDF.", "err");
+          return;
+        }
+        await invokeShare(cachedBlob, cachedFilename);
       } catch (err) {
         if (err && err.name === "AbortError") {
           setStatus("Share cancelled.", "");
@@ -352,16 +416,27 @@
       }
     };
 
-    // Silently warm up PDF + Drive/Supabase link in background if missing
+    // Prepare PDF + Drive/Supabase link before enabling WhatsApp link button (prevents race condition)
     if (!cachedPdfUrl && typeof window.generateInvoicePdfBlob === "function") {
+      setOpenWaState("preparing");
+      setStatus("Preparing Invoice PDF...", "");
       ensurePdfBlob(details).then((res) => {
         if (res.blob) cachedBlob = res.blob;
         if (res.filename) cachedFilename = res.filename;
         if (res.pdfUrl) {
           cachedPdfUrl = res.pdfUrl;
+          setOpenWaState("ready");
           setStatus("Invoice link ready.", "ok");
+        } else {
+          setOpenWaState("no-link");
+          setStatus("Unable to upload invoice. Use Share PDF, Download PDF, or Send Message Without Invoice Link.", "err");
         }
-      }).catch(() => {});
+      }).catch(() => {
+        setOpenWaState("no-link");
+        setStatus("Unable to upload invoice. Use Share PDF, Download PDF, or Send Message Without Invoice Link.", "err");
+      });
+    } else if (!cachedPdfUrl) {
+      setOpenWaState("no-link");
     }
   }
 
@@ -372,6 +447,8 @@
     buildInvoiceWhatsAppMessage,
     buildWhatsAppUrl,
     resolveInvoiceFields,
+    pickPreferredPdfUrl,
+    isUrlExpired,
     isSafeHttpsUrl
   };
 
