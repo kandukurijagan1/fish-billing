@@ -730,8 +730,10 @@ const TurboOutboxQueue = {
   },
 
   setItems(items) {
+    let ok = false;
     try {
       localStorage.setItem(this.queueKey, JSON.stringify(items));
+      ok = true;
     } catch (e) {
       console.error("[TurboOutbox] Device storage quota warning:", e);
       if (typeof showFloatingToast === "function") {
@@ -739,6 +741,7 @@ const TurboOutboxQueue = {
       }
     }
     this.updateBadge();
+    return ok;
   },
 
   enqueue(action, payload) {
@@ -788,10 +791,11 @@ const TurboOutboxQueue = {
       items.push(entry);
     }
 
-    this.setItems(items);
-    if (navigator.onLine) {
+    const stored = this.setItems(items);
+    if (stored && navigator.onLine) {
       this.scheduleFlush(200);
     }
+    return { ok: stored, queued: stored, id: entry.id };
   },
 
   updateBadge() {
@@ -959,13 +963,15 @@ window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, la
     console.warn(`[Durable Sync] Supabase ${label} save returned error; queuing for guaranteed retry:`, res && res.error);
     let enqueued = false;
     if (window.TurboOutboxQueue && fallbackAction) {
-      window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
-      enqueued = true;
+      const qRes = window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
+      enqueued = Boolean(qRes && qRes.ok === true);
     }
     if (typeof window.updateCloudSyncBadge === "function") {
-      window.updateCloudSyncBadge(navigator.onLine ? "offline_queued" : "offline");
+      window.updateCloudSyncBadge(enqueued ? (navigator.onLine ? "offline_queued" : "offline") : "offline");
     }
-    return enqueued ? { ok: false, status: "queued", queued: true, error: res && res.error } : res;
+    return enqueued
+      ? { ok: false, status: "queued", queued: true, error: res && res.error }
+      : { ok: false, status: "uncertain", uncertain: true, error: (res && res.error) || { message: "Offline queue unavailable or browser storage full." } };
   }).catch((err) => {
     if (window._isPermanentPermissionError(err)) {
       if (typeof window.updateCloudSyncBadge === "function") {

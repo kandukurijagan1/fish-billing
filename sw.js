@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.88.0-outbox-queued';
+const CACHE_NAME = 'aaryan-aqua-v5.89.0-durable-outbox-verify';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
