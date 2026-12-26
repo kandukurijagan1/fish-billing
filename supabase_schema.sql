@@ -438,6 +438,93 @@ using (
 -- values ('cashier@example.com', 'cashier', true)
 -- on conflict (email) do update set role = excluded.role, is_active = excluded.is_active;
 
+-- 5. User Login Activity Table (lets every authorized role update ONLY their own last_login_at safely under RLS)
+create table if not exists public.user_activity (
+  email text primary key check (email = lower(email)),
+  display_name text not null default '',
+  role text not null default 'customer',
+  last_login_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists trg_user_activity_updated_at on public.user_activity;
+create trigger trg_user_activity_updated_at before update on public.user_activity
+  for each row execute function public.set_updated_at();
+
+alter table public.user_activity enable row level security;
+revoke all on public.user_activity from anon;
+grant select, insert, update, delete on public.user_activity to authenticated;
+
+drop policy if exists "Authorized users read user_activity" on public.user_activity;
+create policy "Authorized users read user_activity"
+on public.user_activity for select to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and (
+        au.role in ('super_admin', 'admin')
+        or (
+          au.role in ('cashier', 'operator')
+          and public.user_activity.email = lower((select auth.jwt() ->> 'email'))
+        )
+      )
+  )
+);
+
+drop policy if exists "Authorized users insert own user_activity" on public.user_activity;
+create policy "Authorized users insert own user_activity"
+on public.user_activity for insert to authenticated
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and email = lower((select auth.jwt() ->> 'email'))
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized users update own user_activity" on public.user_activity;
+create policy "Authorized users update own user_activity"
+on public.user_activity for update to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and email = lower((select auth.jwt() ->> 'email'))
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+)
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and email = lower((select auth.jwt() ->> 'email'))
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Admins delete user_activity" on public.user_activity;
+create policy "Admins delete user_activity"
+on public.user_activity for delete to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin')
+  )
+);
+
 -- ============================================================================
 -- REALTIME PUBLICATION & PRIVATE BROADCAST AUTHORIZATION (<1s Cross-Device Sync)
 -- ============================================================================
@@ -447,7 +534,7 @@ declare
   t text;
 begin
   if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
-    foreach t in array array['invoices', 'products', 'customers', 'settings'] loop
+    foreach t in array array['invoices', 'products', 'customers', 'settings', 'user_activity'] loop
       if not exists (
         select 1
         from pg_publication_tables

@@ -1128,7 +1128,7 @@ const TurboDataStore = {
       if (cleanNo) this.invoicesByNo.set(cleanNo, inv);
       if (invNo) this.invoicesByNo.set(invNo.toLowerCase(), inv);
 
-      const isEst = Boolean(inv.isEstimate || (inv.details && inv.details.isEstimate) || cleanNo.startsWith('est-'));
+      const isEst = Boolean(inv.isEstimate || (inv.details && inv.details.isEstimate) || cleanNo.replace(/^#/, '').startsWith('est-'));
       if (isEst) return;
 
       const details = inv.details || {};
@@ -3709,11 +3709,12 @@ window.triggerDatabaseSync = async function(forceReload = false) {
           : { since: new Date(Date.parse(window._lastCloudSyncTimestamp) - 5000).toISOString() };
         const syncStartTime = new Date().toISOString();
 
-        const [invRes, prodRes, custRes, setRes] = await Promise.all([
+        const [invRes, prodRes, custRes, setRes, actRes] = await Promise.all([
           window.SupabaseDB.fetchInvoices(syncOpts),
           window.SupabaseDB.fetchProducts(syncOpts),
           window.SupabaseDB.fetchCustomers(syncOpts),
-          window.SupabaseDB.fetchSettings()
+          window.SupabaseDB.fetchSettings(),
+          (typeof window.SupabaseDB.fetchUserActivity === 'function') ? window.SupabaseDB.fetchUserActivity() : Promise.resolve(null)
         ]);
 
         const isDemoNow = (typeof window.isDemoMode === 'function' && window.isDemoMode()) ||
@@ -3933,6 +3934,23 @@ window.triggerDatabaseSync = async function(forceReload = false) {
                 localStorage.setItem("parties_db", JSON.stringify(partiesDb));
               } catch(e){}
             }
+          }
+        }
+
+        if (actRes && actRes.ok && Array.isArray(actRes.activity)) {
+          const map = (typeof window._getUserActivityMap === 'function') ? window._getUserActivityMap() : {};
+          actRes.activity.forEach(a => {
+            if (a && a.email && a.last_login_at) {
+              const em = String(a.email).toLowerCase().trim();
+              const prevMs = Date.parse(map[em] || "") || 0;
+              const nextMs = Date.parse(a.last_login_at) || 0;
+              if (nextMs >= prevMs) map[em] = a.last_login_at;
+            }
+          });
+          window._userActivityMap = map;
+          try { localStorage.setItem("user_activity_map", JSON.stringify(map)); } catch(_) {}
+          if (typeof window.renderUserManagerTable === 'function') {
+            window.renderUserManagerTable();
           }
         }
 
@@ -4785,6 +4803,27 @@ window._handleSupabaseRealtimeEvent = function(event) {
         }
       }
     }
+
+    // 5. USER LOGIN ACTIVITY STREAM (live Last Login timestamp update across devices!)
+    else if (table === 'user_activity') {
+      const map = (typeof window._getUserActivityMap === 'function') ? window._getUserActivityMap() : {};
+      const row = newRow || oldRow;
+      if (eventType === 'DELETE') {
+        if (row && row.email) {
+          delete map[String(row.email).toLowerCase().trim()];
+        }
+      } else if (newRow && newRow.email && newRow.last_login_at) {
+        const em = String(newRow.email).toLowerCase().trim();
+        const prevMs = Date.parse(map[em] || "") || 0;
+        const nextMs = Date.parse(newRow.last_login_at) || 0;
+        if (nextMs >= prevMs) map[em] = newRow.last_login_at;
+      }
+      window._userActivityMap = map;
+      try { localStorage.setItem("user_activity_map", JSON.stringify(map)); } catch(_) {}
+      if (typeof window.renderUserManagerTable === 'function') {
+        window.renderUserManagerTable();
+      }
+    }
   } catch (err) {
     console.warn("[Supabase Realtime Stream] Event error:", err);
   }
@@ -5281,6 +5320,9 @@ window.loginAsFreeViewer = function(customData = {}) {
         role: role,
         isMainAdmin: false
       });
+    }
+    if (typeof window.updateUserLastLogin === 'function') {
+      window.updateUserLastLogin(email, name, role);
     }
     if (typeof unlockSystemSilently === 'function') unlockSystemSilently(true);
     if (typeof window.applyRolePermissions === 'function') window.applyRolePermissions(role);
@@ -6072,8 +6114,9 @@ function initializeApp() {
           if (curEmail && typeof window.isUserAuthorizedByAdmin === 'function' && window.isUserAuthorizedByAdmin(curEmail)) {
             const matched = authUsers.find(u => (u.email || "").toLowerCase().trim() === curEmail);
             if (matched && String(matched.status || "active").toLowerCase().trim() === "active") {
-              const role = (curEmail === "kandukurijagan99@gmail.com") ? "super_admin" : (matched.role && matched.role !== "super_admin" && matched.role !== "admin" ? matched.role : "customer");
-              const name = (curEmail === "kandukurijagan99@gmail.com") ? "Jagan Kandukuri" : (matched.name || curEmail.split("@")[0]);
+              const isOwnerEarly = (curEmail === "kandukurijagan99@gmail.com");
+              const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(matched.role, isOwnerEarly) : (isOwnerEarly ? "super_admin" : (matched.role && matched.role !== "super_admin" ? matched.role : "customer"));
+              const name = isOwnerEarly ? "Jagan Kandukuri" : (matched.name || curEmail.split("@")[0]);
               console.log("[AUTH] Auto-upgrading active authorized user from cloud:", curEmail, role);
               sessionStorage.removeItem("is_demo_mode");
               localStorage.removeItem("is_demo_mode");
@@ -6442,7 +6485,7 @@ function initializeApp() {
 
     if (matchedUser) {
       canStayUnlocked = true;
-      const role = isMainAdmin ? "super_admin" : (matchedUser.role && matchedUser.role !== "super_admin" && matchedUser.role !== "admin" ? matchedUser.role : "customer");
+      const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(matchedUser.role, isMainAdmin) : (isMainAdmin ? "super_admin" : (matchedUser.role && matchedUser.role !== "super_admin" ? matchedUser.role : "customer"));
       const name = isMainAdmin ? "Jagan Kandukuri" : (matchedUser.name || candidateEmail.split("@")[0]);
       sessionStorage.setItem("session_authenticated", "true");
       sessionStorage.setItem("current_user_email", candidateEmail);
@@ -6453,6 +6496,9 @@ function initializeApp() {
       sessionStorage.setItem("session_last_active_time", Date.now().toString());
       localStorage.setItem("app_authenticated", "true");
       localStorage.setItem("app_locked", "false");
+      if (typeof window.updateUserLastLogin === 'function') {
+        window.updateUserLastLogin(candidateEmail, name, role, true);
+      }
     } else {
       if (typeof window.clearPersistentAuthSession === 'function') {
         window.clearPersistentAuthSession();
@@ -7430,7 +7476,7 @@ function renderDashboardCharts() {
 
   (invoicesDb || []).forEach(inv => {
     if (!inv) return;
-    const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+    const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
     if (isEst) return;
     const invAmt = safeParseAmount(inv.total !== undefined ? inv.total : (inv.details && inv.details.total));
 
@@ -7672,7 +7718,7 @@ window.renderCustomerLedgerSummary = function() {
     const customerMap = new Map();
     (invoicesDb || []).forEach(inv => {
       if (!inv) return;
-      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
       if (isEst) return;
 
       const details = inv.details || {};
@@ -7808,7 +7854,7 @@ function updateDashboardOverview() {
 
     (activeInvoices || []).forEach(inv => {
       if (!inv) return;
-      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
       if (isEst) {
         estCount++;
         return;
@@ -7865,7 +7911,7 @@ function updateDashboardOverview() {
     let allInvoicesTaxable = 0;
     (activeInvoices || []).forEach(inv => {
       if (!inv) return;
-      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
       if (isEst) return;
       const items = inv.items || inv.details?.items || [];
       items.forEach(it => {
@@ -7882,7 +7928,7 @@ function updateDashboardOverview() {
     const profitStatEl = document.getElementById("stat-total-profit");
     const profitPctEl = document.getElementById("stat-profit-pct");
     if (profitStatEl) profitStatEl.textContent = '₹ ' + formatCurrency(estProfit);
-    if (profitPctEl) profitPctEl.textContent = `${profitPct}% Margin`;
+    if (profitPctEl) profitPctEl.textContent = `${profitPct}%`;
 
     // 8th Stat: Settlement & Recovery Rate
     const settlementRate = totalRevenue > 0 ? ((totalCollected / totalRevenue) * 100).toFixed(1) : "100.0";
@@ -7943,7 +7989,7 @@ function updateDashboardOverview() {
     } else {
       recent.forEach(inv => {
         const details = inv.details || {};
-        const isEstimate = Boolean(inv.isEstimate || details.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+        const isEstimate = Boolean(inv.isEstimate || details.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
         const payInfo = typeof getInvoicePaidAndBalance === "function" 
           ? getInvoicePaidAndBalance(inv) 
           : { status: 'Paid', isPaid: true, paid: safeParseAmount(inv.total), balance: 0, total: safeParseAmount(inv.total) };
@@ -17077,12 +17123,12 @@ window.filterInvoicesByStatus = async function() {
   // Filter by document type: 'invoice' vs 'estimate'
   if (typeFilter === "invoice") {
     filtered = filtered.filter(inv => {
-      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
       return !isEst;
     });
   } else if (typeFilter === "estimate") {
     filtered = filtered.filter(inv => {
-      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
       return isEst;
     });
   }
@@ -17226,7 +17272,7 @@ function renderHistoryTableRows(records) {
     const inv = sortedRecords[idx];
     if (!inv) continue;
     const details = inv.details || {};
-    const isEstimate = Boolean(inv.isEstimate || details.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+    const isEstimate = Boolean(inv.isEstimate || details.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
     const payInfo = getInvoicePaidAndBalance(inv);
     const status = payInfo.status;
     const isPaid = payInfo.isPaid;
@@ -21205,18 +21251,25 @@ window.getAuthorizedUsersList = function() {
     // Single source of truth: cloudList (from Supabase) takes absolute priority; fallback to localList
     const sourceArr = cloudList !== null ? cloudList : (localList !== null ? localList : (window.DEFAULT_AUTHORIZED_USERS || []));
 
+    const activityMap = (typeof window._getUserActivityMap === 'function') ? window._getUserActivityMap() : {};
+    const pickLatestTs = (a, b) => {
+      const ta = a ? (Date.parse(a) || 0) : 0;
+      const tb = b ? (Date.parse(b) || 0) : 0;
+      if (tb > ta) return b;
+      return a || b || null;
+    };
+    const storedMainRow = (Array.isArray(sourceArr) ? sourceArr : []).find(u => u && String(u.email || "").toLowerCase().trim() === mainAdminNorm);
+
     const map = new Map();
     (Array.isArray(sourceArr) ? sourceArr : []).forEach(u => {
       if (u && u.email) {
         const k = u.email.toLowerCase().trim();
         if (k !== mainAdminNorm && !isRevoked(k)) {
           const userCopy = Object.assign({}, u);
-          // Only kandukurijagan99@gmail.com is Main Admin. All others are customers (or assigned staff)
-          if (userCopy.role === "super_admin" || userCopy.isMainAdmin) {
-            userCopy.role = "customer";
-            userCopy.isMainAdmin = false;
-          }
-          userCopy.role = userCopy.role || "customer";
+          // Only kandukurijagan99@gmail.com is super_admin; "admin" (Full Access Client) stays intact!
+          userCopy.isMainAdmin = false;
+          userCopy.role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(userCopy.role, false) : ((userCopy.role === "super_admin" || !userCopy.role) ? "customer" : userCopy.role);
+          userCopy.lastLogin = pickLatestTs(userCopy.lastLogin, activityMap[k] || null);
           userCopy.name = (userCopy.name || k.split("@")[0]).replace(/\s*\([^)]*\)/g, '').trim();
           map.set(k, userCopy);
         }
@@ -21239,14 +21292,24 @@ window.getAuthorizedUsersList = function() {
     return true;
   });
 
-  // Main Admin is ALWAYS permanent index 0
+  // Main Admin is ALWAYS permanent index 0 (uses real recorded lastLogin instead of fake now())
+  const realActMap = (typeof window._getUserActivityMap === 'function') ? window._getUserActivityMap() : {};
+  let storedMainLastLogin = null;
+  try {
+    const rawGs = (typeof globalSettings !== 'undefined' && Array.isArray(globalSettings.authorizedUsers)) ? globalSettings.authorizedUsers : [];
+    const foundMain = rawGs.find(u => u && String(u.email || "").toLowerCase().trim() === mainAdminNorm);
+    if (foundMain && foundMain.lastLogin) storedMainLastLogin = foundMain.lastLogin;
+  } catch(_) {}
+  const actMain = realActMap[mainAdminNorm] || null;
+  const mainLastLogin = ((Date.parse(actMain || "") || 0) >= (Date.parse(storedMainLastLogin || "") || 0)) ? (actMain || storedMainLastLogin) : storedMainLastLogin;
+
   list.unshift({
     email: mainAdminNorm,
     name: "Jagan Kandukuri",
     role: "super_admin",
     status: "active",
     addedAt: "2026-09-01T00:00:00.000Z",
-    lastLogin: new Date().toISOString(),
+    lastLogin: mainLastLogin || null,
     isMainAdmin: true
   });
 
@@ -21342,7 +21405,7 @@ window.cleanStorageOfUnauthorizedUsers = function() {
           u.name = (u.name || "Jagan Kandukuri").replace(/\s*\([^)]*\)/g, '').trim() || "Jagan Kandukuri";
         } else {
           u.isMainAdmin = false;
-          if (u.role === "super_admin" || u.role === "admin" || !u.role) {
+          if (u.role === "super_admin" || !u.role) {
             u.role = "customer";
           }
         }
@@ -21390,7 +21453,7 @@ window.cleanStorageOfUnauthorizedUsers = function() {
             sessionStorage.setItem("current_user_name", sess.name);
           } else if (sess) {
             sess.isMainAdmin = false;
-            if (sess.role === "super_admin" || sess.role === "admin" || !sess.role) {
+            if (sess.role === "super_admin" || !sess.role) {
               sess.role = "customer";
               localStorage.setItem("aaryan_auth_session", JSON.stringify(sess));
               sessionStorage.setItem("is_main_admin", "false");
@@ -21403,6 +21466,31 @@ window.cleanStorageOfUnauthorizedUsers = function() {
   } catch (_) {}
 };
 window.cleanStorageOfUnauthorizedUsers();
+
+// Single source of truth for allowed app roles (never strips "admin" / Full Access Client!)
+window.resolveAllowedUserRole = function(rawRole, isMainAdmin = false) {
+  if (isMainAdmin) return "super_admin";
+  const r = String(rawRole || "").toLowerCase().trim();
+  if (r === "admin" || r === "full_access" || r === "client_admin" || r === "administrator") return "admin";
+  if (r === "operator" || r === "staff" || r === "cashier" || r === "billing") return "operator";
+  return "customer";
+};
+
+window._getUserActivityMap = function() {
+  if (window._userActivityMap && typeof window._userActivityMap === 'object') {
+    return window._userActivityMap;
+  }
+  let map = {};
+  try {
+    const raw = localStorage.getItem("user_activity_map");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed;
+    }
+  } catch(_) {}
+  window._userActivityMap = map;
+  return map;
+};
 
 // Check if an email is genuinely authorized by Main Admin
 window.isUserAuthorizedByAdmin = function(email) {
@@ -21459,14 +21547,30 @@ window.saveAuthorizedUsersList = function(list, skipSync = false) {
   }
 };
 
-// 3. Update last login timestamp for an authorized user
-window.updateUserLastLogin = function(email) {
+// 3. Update last login timestamp for an authorized user (syncs to Supabase user_activity + Realtime!)
+window.updateUserLastLogin = function(email, displayName = "", role = "", isSessionRestore = false) {
   const normEmail = (email || "").toLowerCase().trim();
   if (!normEmail) return;
+  const nowMs = Date.now();
+  const minGapMs = isSessionRestore ? 60000 : 10000;
+  window._lastLoginWriteMsByEmail = window._lastLoginWriteMsByEmail || {};
+  if (window._lastLoginWriteMsByEmail[normEmail] && (nowMs - window._lastLoginWriteMsByEmail[normEmail]) < minGapMs) {
+    return;
+  }
+  window._lastLoginWriteMsByEmail[normEmail] = nowMs;
+
+  const nowIso = new Date(nowMs).toISOString();
+  const map = (typeof window._getUserActivityMap === 'function') ? window._getUserActivityMap() : {};
+  map[normEmail] = nowIso;
+  window._userActivityMap = map;
+  try { localStorage.setItem("user_activity_map", JSON.stringify(map)); } catch(_) {}
+
   const list = window.getAuthorizedUsersList();
   const user = list.find(u => (u.email || "").toLowerCase().trim() === normEmail);
+  const resolvedName = displayName || (user && user.name) || normEmail.split("@")[0];
+  const resolvedRole = role || (user && user.role) || (normEmail === (window.AUTHORIZED_LOGIN_EMAIL || "kandukurijagan99@gmail.com").toLowerCase().trim() ? "super_admin" : "customer");
   if (user) {
-    user.lastLogin = new Date().toISOString();
+    user.lastLogin = nowIso;
     try {
       localStorage.setItem("authorized_users", JSON.stringify(list));
       if (typeof globalSettings !== 'undefined') {
@@ -21475,6 +21579,21 @@ window.updateUserLastLogin = function(email) {
       }
     } catch (e) {}
   }
+
+  // Persist to public.user_activity (works under RLS for ALL authorized roles, not just super_admin!)
+  if (window.SupabaseDB && typeof window.SupabaseDB.recordUserLogin === 'function') {
+    window.SupabaseDB.recordUserLogin(normEmail, resolvedName, resolvedRole).catch(e => {
+      console.warn("[Supabase] recordUserLogin note:", e);
+    });
+  }
+  // Admins also keep global_settings.authorizedUsers synced as a legacy copy
+  if ((resolvedRole === 'super_admin' || resolvedRole === 'admin') && typeof globalSettings !== 'undefined' && window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
+    window.SupabaseDB.saveSettings(globalSettings).catch(() => {});
+  }
+
+  if (typeof window.renderUserManagerTable === 'function') {
+    window.renderUserManagerTable();
+  }
 };
 
 // Clear session activity / Last Login timestamp for a specific user
@@ -21482,11 +21601,19 @@ window.clearUserSessionActivity = async function(email) {
   const normEmail = (email || "").toLowerCase().trim();
   if (!normEmail) return;
 
+  const map = (typeof window._getUserActivityMap === 'function') ? window._getUserActivityMap() : {};
+  delete map[normEmail];
+  window._userActivityMap = map;
+  try { localStorage.setItem("user_activity_map", JSON.stringify(map)); } catch(_) {}
+
   const list = window.getAuthorizedUsersList();
   const user = list.find(u => (u.email || "").toLowerCase().trim() === normEmail);
   if (user) {
     user.lastLogin = null;
     window.saveAuthorizedUsersList(list);
+  }
+  if (window.SupabaseDB && typeof window.SupabaseDB.clearUserActivity === 'function') {
+    window.SupabaseDB.clearUserActivity(normEmail).catch(() => {});
   }
 
   const currentEmail = (sessionStorage.getItem("current_user_email") || "").toLowerCase().trim();
@@ -21504,12 +21631,18 @@ window.clearAllSessionActivities = async function() {
   const confirmed = confirm("Are you sure you want to clear all session activity & last login timestamps for all accounts?");
   if (!confirmed) return;
 
+  window._userActivityMap = {};
+  try { localStorage.removeItem("user_activity_map"); } catch(_) {}
+
   const list = window.getAuthorizedUsersList();
   list.forEach(u => {
     u.lastLogin = null;
   });
 
   window.saveAuthorizedUsersList(list);
+  if (window.SupabaseDB && typeof window.SupabaseDB.clearUserActivity === 'function') {
+    window.SupabaseDB.clearUserActivity(null).catch(() => {});
+  }
 
   try {
     if (typeof AppSecurity !== 'undefined' && typeof AppSecurity.clearAuditLogs === 'function') {
@@ -21618,7 +21751,7 @@ window.verifyAndAuthorizeUser = async function(email, displayName) {
     ? { email: normEmail, name: displayName || "Jagan Kandukuri", role: "super_admin", status: "active", isMainAdmin: true }
     : (usersList.find(u => (u.email || "").toLowerCase().trim() === normEmail) || { email: normEmail, name: displayName || normEmail.split("@")[0], role: "customer", status: "active" });
 
-  const role = isMainAdmin ? "super_admin" : (matchedUser.role && matchedUser.role !== "super_admin" && matchedUser.role !== "admin" ? matchedUser.role : "customer");
+  const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(matchedUser.role, isMainAdmin) : (isMainAdmin ? "super_admin" : (matchedUser.role && matchedUser.role !== "super_admin" ? matchedUser.role : "customer"));
   const name = displayName || matchedUser.name || (isMainAdmin ? "Jagan Kandukuri" : normEmail.split("@")[0]);
 
   // Store persistent session
@@ -21632,7 +21765,7 @@ window.verifyAndAuthorizeUser = async function(email, displayName) {
   }
 
   if (typeof window.updateUserLastLogin === 'function') {
-    window.updateUserLastLogin(normEmail);
+    window.updateUserLastLogin(normEmail, name, role);
   }
 
   sessionStorage.removeItem("is_demo_mode");
@@ -21861,27 +21994,30 @@ window.renderUserManagerTable = function() {
     const userEmailNorm = (u.email || '').toLowerCase().trim();
     const isPrimaryMaster = (userEmailNorm === mainAdminNorm);
     const isMain = isPrimaryMaster;
-    const role = isMain ? 'super_admin' : (u.role && u.role !== 'super_admin' && u.role !== 'admin' ? u.role : 'customer');
+    const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(u.role, isMain) : (isMain ? 'super_admin' : (u.role && u.role !== 'super_admin' ? u.role : 'customer'));
     const status = isMain ? 'active' : (u.status || 'active');
     const isActive = (status === 'active');
+    const emailArg = escapeHtml(JSON.stringify(u.email || ''));
 
     let roleBadge = '';
     if (isMain) {
-      roleBadge = `<span style="background: #fef3c7; color: #92400e; border: 1px solid #fde68a; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px;"><i class="fa-solid fa-crown" style="color: #d97706;"></i> Main Admin (Master)</span>`;
+      roleBadge = `<span style="background: #fef3c7; color: #92400e; border: 1px solid #fde68a; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;"><i class="fa-solid fa-crown" style="color: #d97706;"></i> Main Admin (Master)</span>`;
+    } else if (role === 'admin') {
+      roleBadge = `<span style="background: #e0f2fe; color: #075985; border: 1px solid #bae6fd; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;"><i class="fa-solid fa-shield-halved" style="color: #0284c7;"></i> Full Access Client</span>`;
     } else if (role === 'operator') {
-      roleBadge = `<span style="background: #f3e8ff; color: #6b21a8; border: 1px solid #e9d5ff; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px;"><i class="fa-solid fa-briefcase" style="color: #9333ea;"></i> Billing Staff</span>`;
+      roleBadge = `<span style="background: #f3e8ff; color: #6b21a8; border: 1px solid #e9d5ff; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;"><i class="fa-solid fa-briefcase" style="color: #9333ea;"></i> Billing Staff</span>`;
     } else {
-      roleBadge = `<span style="background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px;"><i class="fa-solid fa-user-check" style="color: #16a34a;"></i> Customer</span>`;
+      roleBadge = `<span style="background: #dcfce7; color: #166534; border: 1px solid #bbf7d0; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;"><i class="fa-solid fa-user-check" style="color: #16a34a;"></i> Customer</span>`;
     }
 
     const statusBadge = isActive
-      ? `<span style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px;"><i class="fa-solid fa-circle" style="font-size: 7px; color: #10b981;"></i> Active</span>`
-      : `<span style="background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px;"><i class="fa-solid fa-circle" style="font-size: 7px; color: #f43f5e;"></i> Suspended</span>`;
+      ? `<span style="background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;"><i class="fa-solid fa-circle" style="font-size: 7px; color: #10b981;"></i> Active</span>`
+      : `<span style="background: #fff1f2; color: #be123c; border: 1px solid #fecdd3; padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11px; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;"><i class="fa-solid fa-circle" style="font-size: 7px; color: #f43f5e;"></i> Suspended</span>`;
 
     let lastLoginStr = "Never";
     if (u.lastLogin) {
       try {
-        lastLoginStr = new Date(u.lastLogin).toLocaleDateString("en-IN", { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+        lastLoginStr = new Date(u.lastLogin).toLocaleString("en-IN", { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true });
       } catch (e) {
         lastLoginStr = u.lastLogin;
       }
@@ -21893,17 +22029,17 @@ window.renderUserManagerTable = function() {
 
     let actionBtns = '';
     if (isPrimaryMaster) {
-      actionBtns = `<span style="color: #475569; font-size: 11px; font-weight: 600; background: #f1f5f9; border: 1px solid #e2e8f0; padding: 4px 10px; border-radius: 6px; display: inline-flex; align-items: center; gap: 5px;"><i class="fa-solid fa-lock" style="font-size: 9px; color: #64748b;"></i> Permanent Master Account</span>`;
+      actionBtns = `<span style="color: #475569; font-size: 11px; font-weight: 600; background: #f1f5f9; border: 1px solid #e2e8f0; padding: 4px 10px; border-radius: 6px; display: inline-flex; align-items: center; gap: 5px; white-space: nowrap;"><i class="fa-solid fa-lock" style="font-size: 9px; color: #64748b;"></i> Permanent Master Account</span>`;
     } else {
       actionBtns = `
         <div style="display: flex; gap: 6px; justify-content: flex-end; align-items: center;">
-          <button type="button" class="btn btn-xs" onclick="window.toggleUserStatus('${escapeHtml(u.email)}')" style="background: ${isActive ? '#fff1f2' : '#ecfdf5'}; color: ${isActive ? '#be123c' : '#047857'}; border: 1px solid ${isActive ? '#fecdd3' : '#a7f3d0'}; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;" title="${isActive ? 'Suspend Access' : 'Activate Access'}">
+          <button type="button" class="btn btn-xs" onclick="window.toggleUserStatus(${emailArg})" style="background: ${isActive ? '#fff1f2' : '#ecfdf5'}; color: ${isActive ? '#be123c' : '#047857'}; border: 1px solid ${isActive ? '#fecdd3' : '#a7f3d0'}; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;" title="${isActive ? 'Suspend Access' : 'Activate Access'}">
             <i class="fa-solid ${isActive ? 'fa-pause' : 'fa-play'}"></i> ${isActive ? 'Suspend' : 'Activate'}
           </button>
-          <button type="button" class="btn btn-xs" onclick="window.openEditUserModal('${escapeHtml(u.email)}')" style="background: #f8fafc; color: #334155; border: 1px solid #cbd5e1; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;" title="Edit Role & Permissions">
+          <button type="button" class="btn btn-xs" onclick="window.openEditUserModal(${emailArg})" style="background: #f8fafc; color: #334155; border: 1px solid #cbd5e1; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;" title="Edit Role & Permissions">
             <i class="fa-solid fa-pen"></i> Edit
           </button>
-          <button type="button" class="btn btn-xs" onclick="window.deleteAuthorizedUser('${escapeHtml(u.email)}')" style="background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center;" title="Revoke Google Access & Delete User">
+          <button type="button" class="btn btn-xs" onclick="window.deleteAuthorizedUser(${emailArg})" style="background: #fef2f2; color: #b91c1c; border: 1px solid #fecaca; border-radius: 5px; padding: 4px 8px; font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center;" title="Revoke Google Access & Delete User">
             <i class="fa-solid fa-trash"></i>
           </button>
         </div>
@@ -21912,7 +22048,15 @@ window.renderUserManagerTable = function() {
 
     const avatarBg = isMain
       ? 'linear-gradient(135deg, #f59e0b, #d97706)'
-      : (role === 'operator' ? 'linear-gradient(135deg, #8b5cf6, #6d28d9)' : 'linear-gradient(135deg, #10b981, #059669)');
+      : (role === 'admin' ? 'linear-gradient(135deg, #0284c7, #0369a1)' : (role === 'operator' ? 'linear-gradient(135deg, #8b5cf6, #6d28d9)' : 'linear-gradient(135deg, #10b981, #059669)'));
+
+    const roleSubtitle = isPrimaryMaster
+      ? '<div style="font-size: 10.5px; color: #b45309; font-weight: 700; display: flex; align-items: center; gap: 3px; margin-top: 2px;"><i class="fa-solid fa-crown" style="font-size: 9px;"></i> Primary Master Administrator</div>'
+      : (role === 'admin'
+        ? '<div style="font-size: 10.5px; color: #0369a1; font-weight: 600; margin-top: 2px;">All Business Operations</div>'
+        : (role === 'operator'
+          ? '<div style="font-size: 10.5px; color: #6b21a8; font-weight: 600; margin-top: 2px;">Billing Staff</div>'
+          : '<div style="font-size: 10.5px; color: #166534; font-weight: 600; margin-top: 2px;">Customer Account</div>'));
 
     return `
       <tr style="border-bottom: 1px solid #e2e8f0; transition: background 0.15s; vertical-align: middle;" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background='transparent'">
@@ -21923,20 +22067,20 @@ window.renderUserManagerTable = function() {
             </div>
             <div>
               <div style="font-weight: 700; color: #0f172a; font-size: 13px; line-height: 1.2;">${escapeHtml(cleanDisplayName)}</div>
-              ${isPrimaryMaster ? '<div style="font-size: 10.5px; color: #b45309; font-weight: 700; display: flex; align-items: center; gap: 3px; margin-top: 2px;"><i class="fa-solid fa-crown" style="font-size: 9px;"></i> Primary Master Administrator</div>' : (role === 'operator' ? '<div style="font-size: 10.5px; color: #6b21a8; font-weight: 600; margin-top: 2px;">Billing Staff</div>' : '<div style="font-size: 10.5px; color: #166534; font-weight: 600; margin-top: 2px;">Customer Account</div>')}
+              ${roleSubtitle}
             </div>
           </div>
         </td>
         <td style="padding: 12px 14px;">
-          <span style="color: #0369a1; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 600; background: #f0f9ff; border: 1px solid #bae6fd; padding: 2px 7px; border-radius: 5px;">${escapeHtml(u.email)}</span>
+          <span style="color: #0369a1; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 600; background: #f0f9ff; border: 1px solid #bae6fd; padding: 2px 7px; border-radius: 5px; white-space: nowrap;">${escapeHtml(u.email)}</span>
         </td>
         <td style="padding: 12px 14px;">${roleBadge}</td>
         <td style="padding: 12px 14px;">${statusBadge}</td>
-        <td style="padding: 12px 14px;">
+        <td style="padding: 12px 14px; white-space: nowrap;">
           ${u.lastLogin ? `
-            <div style="display: inline-flex; align-items: center; gap: 6px;">
-              <span style="color: #475569; font-size: 12px; font-weight: 500;">${lastLoginStr}</span>
-              <button type="button" onclick="window.clearUserSessionActivity('${escapeHtml(u.email)}')" title="Clear session activity (Reset Last Login)" style="background: #f1f5f9; border: 1px solid #e2e8f0; color: #64748b; border-radius: 4px; padding: 1px 6px; font-size: 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px;" onmouseover="this.style.background='#fee2e2'; this.style.color='#b91c1c'; this.style.borderColor='#fca5a5';" onmouseout="this.style.background='#f1f5f9'; this.style.color='#64748b'; this.style.borderColor='#e2e8f0';">
+            <div style="display: inline-flex; align-items: center; gap: 6px; white-space: nowrap;">
+              <span style="color: #475569; font-size: 11.5px; font-weight: 600;">${lastLoginStr}</span>
+              <button type="button" onclick="window.clearUserSessionActivity(${emailArg})" title="Clear session activity (Reset Last Login)" style="background: #f1f5f9; border: 1px solid #e2e8f0; color: #64748b; border-radius: 4px; padding: 1px 6px; font-size: 10px; cursor: pointer; display: inline-flex; align-items: center; gap: 3px;" onmouseover="this.style.background='#fee2e2'; this.style.color='#b91c1c'; this.style.borderColor='#fca5a5';" onmouseout="this.style.background='#f1f5f9'; this.style.color='#64748b'; this.style.borderColor='#e2e8f0';">
                 <i class="fa-solid fa-xmark"></i> Clear
               </button>
             </div>
@@ -21958,7 +22102,7 @@ window.openAddUserModal = function() {
   document.getElementById("user-input-email").readOnly = false;
   document.getElementById("user-input-name").value = "";
   document.getElementById("user-input-password").value = "";
-  document.getElementById("user-input-role").value = "customer";
+  document.getElementById("user-input-role").value = "admin";
   document.getElementById("user-input-status").value = "active";
   modal.classList.remove("hidden");
   modal.style.display = "flex";
@@ -21993,12 +22137,38 @@ window.closeUserModal = function() {
   }
 };
 
+window.copyLastUserAllowlistSql = function() {
+  const codeEl = document.getElementById("user-supabase-sql-code");
+  const sqlText = codeEl ? codeEl.textContent : "";
+  if (!sqlText) return;
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    navigator.clipboard.writeText(sqlText).then(() => {
+      if (typeof showFloatingToast === 'function') showFloatingToast("📋 Supabase allowlist SQL copied!", "success", 2500);
+    }).catch(() => {});
+  }
+};
+
+window.showUserSupabaseSqlHelper = function(email, role, isActive = true) {
+  const box = document.getElementById("user-supabase-sql-helper");
+  const codeEl = document.getElementById("user-supabase-sql-code");
+  if (!box || !codeEl || !email) return;
+  const safeEmail = String(email).toLowerCase().trim().replace(/'/g, "''");
+  const dbRole = role === "admin" ? "admin" : (role === "operator" ? "operator" : "viewer");
+  codeEl.textContent =
+`insert into public.authorized_users (email, role, is_active)
+values ('${safeEmail}', '${dbRole}', ${isActive ? 'true' : 'false'})
+on conflict (email) do update
+set role = excluded.role, is_active = excluded.is_active;`;
+  box.style.display = "block";
+};
+
 window.saveUserAccessSubmit = async function(e) {
   if (e && e.preventDefault) e.preventDefault();
   const origEmail = (document.getElementById("user-edit-orig-email")?.value || "").toLowerCase().trim();
   const email = (document.getElementById("user-input-email")?.value || "").toLowerCase().trim();
   const name = (document.getElementById("user-input-name")?.value || "").trim();
-  const role = document.getElementById("user-input-role")?.value || "admin";
+  const rawRole = document.getElementById("user-input-role")?.value || "admin";
+  const role = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(rawRole, false) : rawRole;
   const status = document.getElementById("user-input-status")?.value || "active";
   const password = document.getElementById("user-input-password")?.value || "";
 
@@ -22062,16 +22232,8 @@ window.saveUserAccessSubmit = async function(e) {
 
   window.saveAuthorizedUsersList(list);
 
-  // Persist directly to Supabase PostgreSQL DB!
-  if (typeof globalSettings !== 'undefined') {
-    globalSettings.authorizedUsers = list;
-    if (window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
-      try {
-        await window.SupabaseDB.saveSettings(globalSettings);
-      } catch(err) {
-        console.warn("[Supabase] Failed to persist user to Supabase:", err);
-      }
-    }
+  if (typeof window.showUserSupabaseSqlHelper === 'function') {
+    window.showUserSupabaseSqlHelper(email, role, status === "active");
   }
 
   if (typeof window.renderUserManagerTable === 'function') {
@@ -22097,12 +22259,8 @@ window.toggleUserStatus = async function(email) {
   // Persist locally and to cloud
   window.saveAuthorizedUsersList(list);
 
-  if (typeof globalSettings !== 'undefined' && window.SupabaseDB && typeof window.SupabaseDB.saveSettings === 'function') {
-    try {
-      await window.SupabaseDB.saveSettings(globalSettings);
-    } catch(err) {
-      console.warn("[Supabase] Failed to persist toggleUserStatus to Supabase:", err);
-    }
+  if (typeof window.showUserSupabaseSqlHelper === 'function') {
+    window.showUserSupabaseSqlHelper(normEmail, user.role || "customer", user.status === "active");
   }
 
   if (typeof window.renderUserManagerTable === 'function') {
@@ -22284,7 +22442,7 @@ window.applyRolePermissions = function(role) {
       `;
     } else {
       const roleIcon = isSuperAdmin ? "fa-crown" : (isAdmin ? "fa-shield-halved" : "fa-briefcase");
-      const roleLabel = isSuperAdmin ? "Main Admin" : (isAdmin ? "Admin" : "Staff");
+      const roleLabel = isSuperAdmin ? "Main Admin" : (isAdmin ? "Full Access Client" : "Staff");
       const badgeBg = isSuperAdmin ? "background: rgba(245, 158, 11, 0.15); border: 1px solid rgba(245, 158, 11, 0.35); color: #f59e0b;"
         : (isAdmin ? "background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.35); color: #38bdf8;"
         : "background: rgba(168, 85, 247, 0.15); border: 1px solid rgba(168, 85, 247, 0.35); color: #a855f7;");
@@ -22330,7 +22488,7 @@ window.applyRolePermissions = function(role) {
       ? `Aaryan Aqua Needs • Main Administrator Master: <strong>${escapeHtml(email)}</strong>`
       : (isViewOnly
         ? `Commercial Product Preview • Read-Only Mode • License contact: <strong>kandukurijagan99@gmail.com</strong>`
-        : `Aaryan Aqua Needs • Logged in as: <strong>${escapeHtml(email)}</strong> (${isAdmin ? 'Admin' : 'Staff'})`);
+        : `Aaryan Aqua Needs • Logged in as: <strong>${escapeHtml(email)}</strong> (${isAdmin ? 'Full Access Client' : 'Staff'})`);
   }
 
   // 5. Navigation links: FOR UNKNOWN VIEWERS, ONLY ALLOW GST BILLING, INVOICE HISTORY, AND PRODUCTS!
@@ -22678,7 +22836,7 @@ window.handleMailLoginSubmit = async function(e) {
     let displayName = enteredEmail.split("@")[0] || "User";
 
     if (isAuthorized) {
-      assignedRole = isMainAdmin ? "super_admin" : (matchedUser?.role && matchedUser?.role !== "super_admin" && matchedUser?.role !== "admin" ? matchedUser?.role : "customer");
+      assignedRole = window.resolveAllowedUserRole ? window.resolveAllowedUserRole(matchedUser?.role, isMainAdmin) : (isMainAdmin ? "super_admin" : (matchedUser?.role && matchedUser?.role !== "super_admin" ? matchedUser?.role : "customer"));
       displayName = isMainAdmin ? "Jagan Kandukuri" : (matchedUser?.name || enteredEmail.split("@")[0]);
     } else {
       let customerName = "";
@@ -22712,6 +22870,10 @@ window.handleMailLoginSubmit = async function(e) {
 
     // Unlock application
     unlockSystemSilently(true);
+
+    if (isAuthorized && typeof window.updateUserLastLogin === 'function') {
+      window.updateUserLastLogin(enteredEmail, displayName, assignedRole);
+    }
 
     if (typeof window.applyRolePermissions === 'function') {
       window.applyRolePermissions(assignedRole);

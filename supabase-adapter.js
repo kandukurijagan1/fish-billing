@@ -1134,6 +1134,101 @@
       });
     },
 
+    // --- USER LOGIN ACTIVITY (Live Last Login Tracking Across Devices) ---
+    async recordUserLogin(email, displayName = "", role = "") {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      const normEmail = String(email || "").trim().toLowerCase();
+      if (!sb || !normEmail) return { ok: false, error: "not_configured" };
+      const meta = makeWriteMeta();
+      const row = {
+        email: normEmail,
+        display_name: String(displayName || "").trim(),
+        role: String(role || "customer").trim(),
+        last_login_at: meta.updatedAt,
+        updated_at: meta.updatedAt
+      };
+      this.broadcastMutation({
+        table: "user_activity",
+        eventType: "UPSERT",
+        id: normEmail,
+        newRow: row,
+        ...meta
+      });
+      return enqueueWrite(`user_activity:${normEmail}`, async () => {
+        try {
+          const { data, error } = await sb.from("user_activity").upsert(row, { onConflict: "email" });
+          if (error) {
+            const msg = String(error.message || "").toLowerCase();
+            if (error.code === "PGRST205" || msg.includes("user_activity")) {
+              return { ok: false, missingTable: true, error };
+            }
+            console.warn("[Supabase] recordUserLogin error:", error);
+            return { ok: false, error };
+          }
+          return { ok: true, data, lastLoginAt: meta.updatedAt };
+        } catch (err) {
+          console.warn("[Supabase] recordUserLogin exception:", err);
+          return { ok: false, error: err };
+        }
+      });
+    },
+
+    async fetchUserActivity() {
+      if (isDemoActive()) return { ok: true, activity: [] };
+      const sb = initClient();
+      if (!sb) return { ok: false, error: "not_configured" };
+      return dedupeRead("user_activity:all", async () => {
+        try {
+          const { data, error } = await sb
+            .from("user_activity")
+            .select("email, display_name, role, last_login_at, updated_at");
+          if (error) {
+            const msg = String(error.message || "").toLowerCase();
+            if (error.code === "PGRST205" || msg.includes("user_activity")) {
+              return { ok: false, missingTable: true, activity: [] };
+            }
+            return { ok: false, error, activity: [] };
+          }
+          return { ok: true, activity: Array.isArray(data) ? data : [] };
+        } catch (err) {
+          return { ok: false, error: err, activity: [] };
+        }
+      });
+    },
+
+    async clearUserActivity(email = null) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      if (!sb) return { ok: false, error: "not_configured" };
+      const normEmail = email ? String(email).trim().toLowerCase() : null;
+      const meta = makeWriteMeta();
+      this.broadcastMutation({
+        table: "user_activity",
+        eventType: normEmail ? "DELETE" : "BULK_SYNC",
+        id: normEmail || "all",
+        oldRow: normEmail ? { email: normEmail } : undefined,
+        cleared: !normEmail,
+        ...meta
+      });
+      try {
+        let q = sb.from("user_activity").delete();
+        if (normEmail) q = q.eq("email", normEmail);
+        else q = q.neq("email", "___nonexistent___");
+        const { error } = await q;
+        if (error) {
+          const msg = String(error.message || "").toLowerCase();
+          if (error.code === "PGRST205" || msg.includes("user_activity")) {
+            return { ok: false, missingTable: true, error };
+          }
+          return { ok: false, error };
+        }
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: err };
+      }
+    },
+
     // --- SETTINGS ---
     async saveSettings(settings) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
@@ -1400,6 +1495,15 @@
               }
               this._broadcastRealtime({
                 table: 'settings',
+                eventType: payload.eventType,
+                newRow: payload.new,
+                oldRow: payload.old,
+                source: 'postgres_changes'
+              });
+            })
+            .on('postgres_changes', { event: '*', schema: 'public', table: 'user_activity' }, (payload) => {
+              this._broadcastRealtime({
+                table: 'user_activity',
                 eventType: payload.eventType,
                 newRow: payload.new,
                 oldRow: payload.old,

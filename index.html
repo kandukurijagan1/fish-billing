@@ -3990,17 +3990,17 @@
 
                 <tr style="background: #f8fafc; text-align: left; border-bottom: 2px solid #e2e8f0;">
 
-                  <th style="padding: 12px 14px; width: 26%;">User / Customer</th>
+                  <th style="padding: 12px 14px; width: 22%;">User / Customer</th>
 
-                  <th style="padding: 12px 14px; width: 24%;">Google Email</th>
+                  <th style="padding: 12px 14px; width: 22%;">Google Email</th>
 
-                  <th style="padding: 12px 14px; width: 18%;">Role &amp; Permissions</th>
+                  <th style="padding: 12px 14px; width: 17%;">Role &amp; Permissions</th>
 
-                  <th style="padding: 12px 14px; width: 12%;">Status</th>
+                  <th style="padding: 12px 14px; width: 10%;">Status</th>
 
-                  <th style="padding: 12px 14px; width: 12%;">Last Login</th>
+                  <th style="padding: 12px 14px; width: 17%;">Last Login</th>
 
-                  <th style="padding: 12px 14px; width: 8%; text-align: right;">Actions</th>
+                  <th style="padding: 12px 14px; width: 12%; text-align: right;">Actions</th>
 
                 </tr>
 
@@ -4014,6 +4014,14 @@
 
             </table>
 
+          </div>
+
+          <div id="user-supabase-sql-helper" style="display: none; margin-top: 14px; background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 12px 14px; color: #e2e8f0;">
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 8px;">
+              <strong style="font-size: 12px; color: #38bdf8;"><i class="fa-solid fa-database"></i> Required Once in Supabase SQL Editor (enables live cloud data access for this user)</strong>
+              <button type="button" class="btn btn-xs" onclick="window.copyLastUserAllowlistSql()" style="background: #0284c7; color: #fff; border: none; border-radius: 6px; padding: 5px 10px; font-size: 11px; font-weight: 700; cursor: pointer;"><i class="fa-solid fa-copy"></i> Copy SQL</button>
+            </div>
+            <pre id="user-supabase-sql-code" style="margin: 0; font-size: 11.5px; line-height: 1.5; white-space: pre-wrap; word-break: break-all; color: #a7f3d0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;"></pre>
           </div>
 
         </div>
@@ -8524,11 +8532,11 @@
 
           <label for="user-input-password" style="display: block; font-size: 12px; font-weight: 700; color: #cbd5e1; margin-bottom: 6px;">
 
-            <i class="fa-solid fa-lock text-cyan"></i> Secure Password / OTP <span style="color: #f43f5e;">*</span>
+            <i class="fa-solid fa-lock text-cyan"></i> Optional Password (for Traditional Login)
 
           </label>
 
-          <input type="password" id="user-input-password" required placeholder="Assign a password for Traditional Login" autocomplete="new-password" style="width: 100%; padding: 10px 12px; background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; color: #ffffff; font-size: 13.5px;">
+          <input type="password" id="user-input-password" placeholder="Leave blank for Google Sign-In only" autocomplete="new-password" style="width: 100%; padding: 10px 12px; background: rgba(30, 41, 59, 0.8); border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; color: #ffffff; font-size: 13.5px;">
 
         </div>
 
@@ -8558,11 +8566,11 @@
 
           <select id="user-input-role" style="width: 100%; padding: 10px 12px; background: #1e293b; border: 1px solid rgba(255,255,255,0.18); border-radius: 8px; color: #ffffff; font-size: 13px;">
 
-            <option value="customer" selected>👤 Customer / Client (View Invoices &amp; Ledger only)</option>
+            <option value="admin">🛡️ Full Access Client / Admin (All Operations: Bills, Stock, Parties, Reports, Settings)</option>
 
-            <option value="operator">💼 Billing Operator / Staff (Create Bills &amp; Inventory)</option>
+            <option value="operator">💼 Billing Staff / Operator (Create Bills &amp; Inventory)</option>
 
-            <option value="admin">🛡️ Administrator (Full Store Management)</option>
+            <option value="customer">👤 Customer / Client (View Invoices &amp; Ledger only)</option>
 
           </select>
 
@@ -11442,13 +11450,13 @@
 
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 
-<script src="supabase-adapter.js?v=5.5.2_20261226_realtime_sync"></script>
+<script src="supabase-adapter.js?v=5.5.3_20261226_full_access_login_sync"></script>
 
 <script src="initial_db.js?v=5.5.1_20261117_hide_session_pill"></script>
 
 <script src="customer-timeline.js?v=5.5.1_20261117_hide_session_pill"></script>
 
-<script src="index_v5.js?v=5.5.2_20261226_realtime_sync"></script>
+<script src="index_v5.js?v=5.5.3_20261226_full_access_login_sync"></script>
 
 
   <!-- FLOATING QUICK MESSAGE BOX IN DEMO ACCOUNT -->
