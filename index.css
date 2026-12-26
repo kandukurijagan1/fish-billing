@@ -14518,9 +14518,60 @@ body.demo-mode-active .demo-billing-message-card {
     max-width: none !important;
   }
 
+  #view-products table,
+  #view-products tbody,
+  #view-products tr,
+  #view-products td {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+    white-space: normal !important;
+  }
+
+  #view-products tbody tr {
+    padding: 12px !important;
+    margin-bottom: 12px !important;
+    border-radius: 12px !important;
+    border: 1px solid #e2e8f0 !important;
+    background: #ffffff !important;
+    overflow: hidden !important;
+  }
+
+  #view-products tbody td {
+    display: flex !important;
+    align-items: center !important;
+    justify-content: space-between !important;
+    gap: 10px !important;
+    padding: 6px 0 !important;
+    white-space: normal !important;
+    word-break: break-word !important;
+    text-align: right !important;
+  }
+
+  #view-products tbody td > * {
+    min-width: 0 !important;
+    max-width: 100% !important;
+    white-space: normal !important;
+    word-break: break-word !important;
+  }
+
+  #view-products tbody td::before {
+    flex-shrink: 0 !important;
+    text-align: left !important;
+    font-weight: 700 !important;
+    color: #64748b !important;
+  }
+
+  #view-products tbody td:last-child {
+    justify-content: flex-end !important;
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+    border-bottom: none !important;
+  }
+
   th,
   td {
-    white-space: nowrap;
     padding: 8px 10px !important;
     font-size: 13px !important;
   }
