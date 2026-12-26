@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.71.0-client-mail';
+const CACHE_NAME = 'aaryan-aqua-v5.72.0-import-disc-fix';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
