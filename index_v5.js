@@ -6727,9 +6727,8 @@ function initializeApp() {
     window.initSupabaseAuthListener();
   }
 
-  // FREE VIEW MODE: Stay unlocked on reload ONLY if not logged out, locked, or timed out!
-  const hasRealViewerEmail = candidateEmail && candidateEmail.includes("@") && !candidateEmail.includes("viewer.com") && !candidateEmail.endsWith("@viewer");
-  if (isDemoSession && hasRealViewerEmail && !isCandidateAuthorized && !isExplicitlyLoggedOut && !isAppLocked && !isTimedOut && !isManuallyLocked && !lockoutStatus.locked) {
+  // SECURITY: Never auto-unlock into free/demo view on reload without an active authenticated session.
+  if (false && isDemoSession && hasRealViewerEmail && !isCandidateAuthorized && !isExplicitlyLoggedOut && !isAppLocked && !isTimedOut && !isManuallyLocked && !lockoutStatus.locked) {
     canStayUnlocked = true;
     isLocked = false;
     localStorage.removeItem("app_locked");
