@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.79.0-dropdown-zindex';
+const CACHE_NAME = 'aaryan-aqua-v5.80.0-direct-pdf-btn';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
