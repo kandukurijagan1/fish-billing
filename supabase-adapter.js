@@ -1095,6 +1095,22 @@
 
         const invoices = (data || []).map(row => this.rowToInvoice(row)).filter(Boolean);
 
+        // Hydrate authoritative individual payment receipts from public.payment_receipts
+        if (invoices.length > 0 && typeof this.fetchCustomerPaymentReceipts === "function") {
+          const invIds = invoices.map(inv => inv.id).filter(Boolean);
+          const rcptRes = await this.fetchCustomerPaymentReceipts(invIds);
+          if (rcptRes && rcptRes.ok && rcptRes.receiptsByInvoice) {
+            invoices.forEach(inv => {
+              const rows = rcptRes.receiptsByInvoice[String(inv.id)];
+              if (Array.isArray(rows) && rows.length > 0) {
+                inv.paymentHistory = rows;
+                inv._receiptsLoaded = true;
+                if (inv.details) inv.details.paymentHistory = rows;
+              }
+            });
+          }
+        }
+
         return { ok: true, invoices };
       });
     },
