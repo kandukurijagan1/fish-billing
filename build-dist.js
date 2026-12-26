@@ -16,6 +16,7 @@ const PUBLIC_ASSET_ALLOWLIST = [
   'invoice_utils_v5.js',
   'supabase-adapter.js',
   'customer-timeline.js',
+  'whatsapp-share.js',
   'initial_db.js',
   'sw.js',
   'manifest.json',

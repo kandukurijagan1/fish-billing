@@ -16330,6 +16330,10 @@ window.triggerAutomatedWhatsAppDispatch = autoDispatchInvoiceToWhatsApp;
 
 // Dual-Mode Native Share: Ultra-Fast 0ms 1-Click WhatsApp Direct + Asynchronous Background Bot Dispatch
 window.shareInvoicePdfNative = async function(details, btnEl = null, force1Click = false, precomputedBase64 = null) {
+  if (window.NativeWhatsAppShare && typeof window.NativeWhatsAppShare.open === "function") {
+    window.NativeWhatsAppShare.open(details);
+    return true;
+  }
   if (!details || !details.invoiceNo) {
     showFloatingToast("⚠️ Please add items to invoice before sharing!", "warning");
     return;
