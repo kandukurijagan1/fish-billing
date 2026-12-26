@@ -14896,49 +14896,51 @@ window.clearPendingPaymentKey = function(invId, paymentFingerprint) {
 };
 
 window.persistInvoiceAtomicOrUpsert = function(inv) {
-  if (!window.SupabaseDB || !window.SupabaseDB.isConfigured() || !inv) return;
+  if (!window.SupabaseDB || !window.SupabaseDB.isConfigured() || !inv) {
+    return Promise.resolve({ ok: false, status: 'failed', reason: 'not_configured' });
+  }
   const requireAtomic = window.REQUIRE_ATOMIC_FINANCIAL_RPCS === true;
   const isSynced = Boolean(inv._syncedFromCloud);
-  if (isSynced) return;
+  if (isSynced) return Promise.resolve({ ok: true, status: 'confirmed', cloudConfirmed: true });
 
   // Edited invoices: MUST go through update_invoice_atomic() (adjusts stock deltas + preserves payments)
   if (inv._isEdit && typeof window.SupabaseDB.updateInvoiceAtomic === 'function') {
     const editId = inv.id || inv.invoiceNo;
     const editKey = inv.editIdempotencyKey || _makeStableUuidKey(`edit_${editId}`);
     inv.editIdempotencyKey = editKey;
-    Promise.resolve(window.SupabaseDB.updateInvoiceAtomic(editId, inv, editKey)).then(res => {
+    return Promise.resolve(window.SupabaseDB.updateInvoiceAtomic(editId, inv, editKey)).then(res => {
       if (res && res.ok) {
         delete inv.editIdempotencyKey;
-        return;
+        return { ok: true, status: 'confirmed', cloudConfirmed: true, data: res.data };
       }
       if (res && res.uncertain) {
         if (typeof showFloatingToast === 'function') {
           showFloatingToast('⏳ Invoice edit confirmation pending — keeping the same safe idempotency key (no duplicate stock change).', 'warning', 6000);
         }
-        return;
+        return { ok: false, status: 'uncertain', uncertain: true, error: res.error };
       }
       const errMsg = res?.error?.message || "Database rejected invoice edit";
       if (typeof showFloatingToast === 'function') showFloatingToast(`⛔ Invoice edit rejected: ${errMsg}`, "error", 5500);
-    }).catch(() => {
+      return { ok: false, status: 'failed', error: res?.error || { message: errMsg } };
+    }).catch((err) => {
       if (typeof showFloatingToast === 'function') {
         showFloatingToast('⏳ Invoice edit outcome uncertain — kept safe idempotency key for reconciliation.', 'warning', 6000);
       }
+      return { ok: false, status: 'uncertain', uncertain: true, error: err };
     });
-    return;
   }
 
   const isNewAtomic = !inv._isEdit && typeof window.SupabaseDB.createInvoiceAtomic === 'function' && Array.isArray(inv.items) && inv.items.length > 0;
   if (!isNewAtomic) {
     if (requireAtomic && Array.isArray(inv.items) && inv.items.length > 0) {
       if (typeof showFloatingToast === 'function') showFloatingToast('⛔ Atomic invoice RPC required but unavailable.', 'error', 5000);
-      return;
+      return Promise.resolve({ ok: false, status: 'failed', error: { message: 'Atomic invoice RPC required but unavailable.' } });
     }
-    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
-    return;
+    return Promise.resolve(window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice"));
   }
   const idemKey = inv.idempotencyKey || `create:${inv.id}`;
   inv.idempotencyKey = idemKey;
-  Promise.resolve(window.SupabaseDB.createInvoiceAtomic(inv, idemKey)).then(res => {
+  return Promise.resolve(window.SupabaseDB.createInvoiceAtomic(inv, idemKey)).then(res => {
     if (res && res.ok) {
       const pendingOps = _readPendingMap('aaryan_pending_atomic_ops');
       if (pendingOps[idemKey]) {
@@ -14957,12 +14959,11 @@ window.persistInvoiceAtomicOrUpsert = function(inv) {
         inv.invoiceNo = res.data.invoice_no;
         if (inv.details) inv.details.invoiceNo = res.data.invoice_no;
       }
-      return;
+      return { ok: true, status: 'confirmed', cloudConfirmed: true, data: res.data };
     }
     if (res && res.rpcMissing && !requireAtomic) {
       // Pre-migration compatibility ONLY (strictly disabled once REQUIRE_ATOMIC_FINANCIAL_RPCS = true)
-      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
-      return;
+      return Promise.resolve(window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice"));
     }
     if (res && res.uncertain) {
       // Never blindly fall back to direct upsert on uncertain outcome; retain same idempotencyKey for safe retry!
@@ -14970,15 +14971,17 @@ window.persistInvoiceAtomicOrUpsert = function(inv) {
       pendingOps[idemKey] = { op: 'create_invoice', id: inv.id, idempotencyKey: idemKey, updatedAt: Date.now() };
       _writePendingMap('aaryan_pending_atomic_ops', pendingOps);
       if (typeof showFloatingToast === 'function') showFloatingToast('⏳ Invoice sync pending verification — retry uses the same safe ID to prevent duplicates.', 'warning', 5500);
-      return;
+      return { ok: false, status: 'uncertain', uncertain: true, error: res.error };
     }
     const errMsg = res?.error?.message || "Database rejected invoice";
     if (typeof showFloatingToast === 'function') showFloatingToast(`⛔ Invoice rejected: ${errMsg}`, "error", 5000);
-  }).catch(() => {
+    return { ok: false, status: 'failed', error: res?.error || { message: errMsg } };
+  }).catch((err) => {
     const pendingOps = _readPendingMap('aaryan_pending_atomic_ops');
     pendingOps[idemKey] = { op: 'create_invoice', id: inv.id, idempotencyKey: idemKey, updatedAt: Date.now() };
     _writePendingMap('aaryan_pending_atomic_ops', pendingOps);
     if (typeof showFloatingToast === 'function') showFloatingToast('⏳ Invoice sync outcome uncertain — kept safe idempotency key for reconciliation.', 'warning', 5500);
+    return { ok: false, status: 'uncertain', uncertain: true, error: err };
   });
 };
 
