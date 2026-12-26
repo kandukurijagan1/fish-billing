@@ -957,13 +957,15 @@ window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, la
       return { ok: false, permissionDenied: true, error: res && res.error };
     }
     console.warn(`[Durable Sync] Supabase ${label} save returned error; queuing for guaranteed retry:`, res && res.error);
+    let enqueued = false;
     if (window.TurboOutboxQueue && fallbackAction) {
       window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
+      enqueued = true;
     }
     if (typeof window.updateCloudSyncBadge === "function") {
       window.updateCloudSyncBadge(navigator.onLine ? "offline_queued" : "offline");
     }
-    return res;
+    return enqueued ? { ok: false, status: "queued", queued: true, error: res && res.error } : res;
   }).catch((err) => {
     if (window._isPermanentPermissionError(err)) {
       if (typeof window.updateCloudSyncBadge === "function") {
