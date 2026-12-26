@@ -826,6 +826,7 @@ const TurboOutboxQueue = {
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
       let syncedToSupabase = false;
+      let lastSbErr = null;
       try {
         if (window.SupabaseDB && window.SupabaseDB.isConfigured() && item.payload) {
           if (item.action === "save_invoice" || item.action === "save_invoices") {
@@ -833,24 +834,28 @@ const TurboOutboxQueue = {
             if (inv && inv.id) {
               const res = await window.SupabaseDB.upsertInvoice(inv);
               if (res && res.ok) syncedToSupabase = true;
+              else if (res && res.error) lastSbErr = res.error;
             }
           } else if (item.action === "save_products") {
             const prods = item.payload.products || item.payload;
             if (Array.isArray(prods) && prods.length > 0) {
               const res = await window.SupabaseDB.saveAllProducts(prods);
               if (res && res.ok) syncedToSupabase = true;
+              else if (res && res.error) lastSbErr = res.error;
             }
           } else if (item.action === "save_parties") {
             const parties = item.payload.parties || item.payload;
             if (Array.isArray(parties) && parties.length > 0) {
               const res = await window.SupabaseDB.saveAllCustomers(parties);
               if (res && res.ok) syncedToSupabase = true;
+              else if (res && res.error) lastSbErr = res.error;
             }
           } else if (item.action === "save_settings") {
             const st = item.payload.settings || item.payload;
             if (st) {
               const res = await window.SupabaseDB.saveSettings(st);
               if (res && res.ok) syncedToSupabase = true;
+              else if (res && res.error) lastSbErr = res.error;
             }
           } else if (item.action === "delete_record") {
             let delRes = null;
@@ -862,6 +867,7 @@ const TurboOutboxQueue = {
               delRes = await window.SupabaseDB.deleteInvoice(item.payload.id);
             }
             if (delRes && delRes.ok) syncedToSupabase = true;
+            else if (delRes && delRes.error) lastSbErr = delRes.error;
           }
         }
       } catch (sbErr) {
@@ -869,6 +875,14 @@ const TurboOutboxQueue = {
       }
 
       if (!syncedToSupabase) {
+        if (typeof window._isPermanentPermissionError === "function" && window._isPermanentPermissionError(lastSbErr)) {
+          console.warn("[TurboOutbox] Dropping unauthorized/RLS-blocked item (not an offline issue):", item.action, lastSbErr);
+          if (typeof window.updateCloudSyncBadge === "function") window.updateCloudSyncBadge("permission_denied");
+          if (typeof showFloatingToast === "function") {
+            showFloatingToast("⛔ Permission Denied by Supabase — check your role/active status in Settings.", "error", 5000);
+          }
+          continue;
+        }
         const useGasFallback = !(window.SupabaseDB && window.SupabaseDB.isConfigured());
         if (useGasFallback) {
           try {
@@ -878,7 +892,7 @@ const TurboOutboxQueue = {
         }
         item.attempts = (item.attempts || 0) + 1;
         item.lastAttemptAt = Date.now();
-        // NEVER discard unsynced business records — keep them durably queued until cloud confirms!
+        // NEVER discard network-failed business records — keep them durably queued until cloud confirms!
         remaining.push(item);
       } else {
         // Optional non-blocking GAS archive mirror ONLY when Supabase is not the primary DB
@@ -907,7 +921,22 @@ const TurboOutboxQueue = {
 };
 window.TurboOutboxQueue = TurboOutboxQueue;
 
-// Durable write helper: checks Supabase result and auto-queues into TurboOutboxQueue on any failure!
+// Distinguish permanent RLS/permission denials (403/42501) from temporary offline/network issues
+window._isPermanentPermissionError = function(err) {
+  if (!err) return false;
+  const code = String(err.code || "").trim();
+  const status = Number(err.status || err.statusCode || 0);
+  const msg = String(err.message || err.details || err || "").toLowerCase();
+  if (msg.includes("jwt expired")) return false;
+  return code === "42501" ||
+    status === 403 ||
+    msg.includes("row-level security") ||
+    msg.includes("permission denied") ||
+    msg.includes("violates row-level security");
+};
+
+// Durable write helper: checks Supabase result and auto-queues into TurboOutboxQueue on network errors!
+// Permanent RLS / permission errors surface explicitly as "Permission Denied" instead of "Saved Offline".
 window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, label = "data") {
   return Promise.resolve(promise).then((res) => {
     if (res && (res.ok || res.blocked)) {
@@ -916,6 +945,16 @@ window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, la
         if (pending === 0) window.updateCloudSyncBadge("live");
       }
       return res;
+    }
+    if (window._isPermanentPermissionError(res && res.error)) {
+      console.warn(`[Durable Sync] Supabase ${label} rejected by RLS/permissions:`, res && res.error);
+      if (typeof window.updateCloudSyncBadge === "function") {
+        window.updateCloudSyncBadge("permission_denied");
+      }
+      if (typeof showFloatingToast === "function") {
+        showFloatingToast(`⛔ Permission Denied saving ${label} — check your role/active status in Settings.`, "error", 5000);
+      }
+      return { ok: false, permissionDenied: true, error: res && res.error };
     }
     console.warn(`[Durable Sync] Supabase ${label} save returned error; queuing for guaranteed retry:`, res && res.error);
     if (window.TurboOutboxQueue && fallbackAction) {
@@ -926,6 +965,15 @@ window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, la
     }
     return res;
   }).catch((err) => {
+    if (window._isPermanentPermissionError(err)) {
+      if (typeof window.updateCloudSyncBadge === "function") {
+        window.updateCloudSyncBadge("permission_denied");
+      }
+      if (typeof showFloatingToast === "function") {
+        showFloatingToast(`⛔ Permission Denied saving ${label} — check your role/active status in Settings.`, "error", 5000);
+      }
+      return { ok: false, permissionDenied: true, error: err };
+    }
     console.warn(`[Durable Sync] Supabase ${label} save failed; queuing for guaranteed retry:`, err);
     if (window.TurboOutboxQueue && fallbackAction) {
       window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
@@ -3722,6 +3770,11 @@ window.updateCloudSyncBadge = function(status) {
     targetBadgeClass = "cloud-sync-pill syncing cursor-pointer";
     targetTextHtml = `<span class="realtime-sync-spinning">🔄</span> Syncing ${outboxCount > 0 ? `(${outboxCount})` : ''}...`;
     showDot = false;
+  } else if (status === "permission_denied") {
+    targetBadgeClass = "cloud-sync-pill offline cursor-pointer";
+    targetTextHtml = "⛔ Permission Denied";
+    targetDotClass = "realtime-radar-dot offline";
+    showDot = true;
   } else if (status === "offline" || status === "offline_queued" || !navigator.onLine) {
     targetBadgeClass = "cloud-sync-pill offline cursor-pointer";
     targetTextHtml = outboxCount > 0 ? `⚡ ${outboxCount} Saved Offline` : "📶 Offline Mode";
@@ -6395,9 +6448,16 @@ function initializeApp() {
     }
   }
 
-  // Pre-load settings & authorized users from Supabase DB early so logins and permissions work instantly
-  if (window.SupabaseDB && typeof window.SupabaseDB.fetchSettings === 'function') {
-    window.SupabaseDB.fetchSettings().then(setRes => {
+  // Pre-load settings & authorized users from Supabase ONLY when a live authenticated session exists
+  // (avoids spurious HTTP 401 console errors on the unauthenticated login screen!)
+  if (!isDemoEarly && (isMainAdminEarly || isStaffEarly || isUnlockedEarly) && window.SupabaseDB && typeof window.SupabaseDB.fetchSettings === 'function') {
+    const loadSettingsIfAuthed = async () => {
+      if (typeof window.SupabaseDB.getSession === 'function') {
+        const sRes = await window.SupabaseDB.getSession();
+        const u = sRes && sRes.session && sRes.session.user;
+        if (!u || u.is_anonymous) return;
+      }
+      const setRes = await window.SupabaseDB.fetchSettings();
       if (setRes && setRes.ok && setRes.settings) {
         if (typeof globalSettings !== 'undefined') {
           globalSettings = Object.assign({}, globalSettings, setRes.settings);
@@ -6406,15 +6466,13 @@ function initializeApp() {
         const authUsers = setRes.settings.authorizedUsers || setRes.settings.authorized_users;
         if (Array.isArray(authUsers)) {
           window.saveAuthorizedUsersList(authUsers, true);
-
-          // CRITICAL: Enforce live suspension / revocation / role changes ONLY for an active unlocked session!
-          // NEVER auto-login from stale localStorage.last_logged_in_email!
           if (!isLocked && sessionStorage.getItem("session_authenticated") === "true" && typeof window.enforceCurrentUserAuthorization === 'function') {
             window.enforceCurrentUserAuthorization(authUsers);
           }
         }
       }
-    }).catch(err => console.warn("[Supabase] Early settings boot note:", err));
+    };
+    loadSettingsIfAuthed().catch(err => console.warn("[Supabase] Early settings boot note:", err));
   }
 
   // Background non-blocking Google Apps Script sync (does not block UI rendering)
@@ -23463,201 +23521,32 @@ window.submitPinLogin = function() {
     return;
   }
 
-  const enteredPin = (pinInput ? pinInput.value : "").trim();
-  if (!enteredPin) {
-    if (errBlock) {
-      errBlock.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Please enter your Cashier PIN.';
-      errBlock.classList.remove("hidden");
-    }
-    if (pinInput) pinInput.focus();
-    return;
+  // Security Hardened: Legacy hardcoded PIN/password bypasses disabled.
+  // Authentication is enforced exclusively via Google OAuth + Supabase Auth JWT + RLS.
+  if (errBlock) {
+    errBlock.innerHTML = '<i class="fa-solid fa-shield-halved"></i> Legacy PIN login is disabled. Please click <strong>Sign in with Google</strong>.';
+    errBlock.classList.remove("hidden");
   }
-
-  const sec = (typeof globalSettings !== 'undefined' && globalSettings.security) ? globalSettings.security : {};
-  const configuredPin = (sec.securityPin || localStorage.getItem("security_pin") || "").toString().trim();
-  const configuredWaPin = (sec.whatsappPin || "").toString().trim();
-  const configuredMasterPwd = (sec.password || localStorage.getItem("master_password") || "").toString().trim();
-
-  // Valid PIN matches:
-  // 1. Configured security PIN (if set)
-  // 2. Configured WhatsApp PIN (if set)
-  // 3. Built-in master counter PINs: "1234", "2026", "2024", "0000"
-  // 4. Also match configured master password in case user types password into PIN input
-  let isMatch = false;
-  if (configuredPin && enteredPin === configuredPin) {
-    isMatch = true;
-  } else if (configuredWaPin && enteredPin === configuredWaPin) {
-    isMatch = true;
-  } else if (["1234", "2026", "2024", "0000"].includes(enteredPin)) {
-    isMatch = true;
-  } else if (configuredMasterPwd && (enteredPin === configuredMasterPwd || enteredPin.toLowerCase() === configuredMasterPwd.toLowerCase())) {
-    isMatch = true;
-  } else if (["admin", "admin123", "Aaryan@2026", "Aaryan@2024"].includes(enteredPin)) {
-    isMatch = true;
+  if (pinInput) pinInput.value = "";
+  if (typeof showFloatingToast === 'function') {
+    showFloatingToast("🔒 Please sign in with Google to access the store.", "info", 3000);
   }
-
-  if (isMatch) {
-    AppSecurity.recordSuccessfulLogin("Cashier (Quick PIN)", "Quick PIN");
-    if (errBlock) {
-      errBlock.classList.add("hidden");
-      errBlock.innerHTML = "";
-    }
-    if (pinInput) pinInput.value = "";
-
-    const userEmail = sec.username || localStorage.getItem("last_logged_in_email") || "kandukurijagan99@gmail.com";
-    sessionStorage.setItem("current_user_email", userEmail);
-    sessionStorage.setItem("current_user_name", "Cashier Admin");
-    sessionStorage.setItem("current_user_role", "admin");
-    sessionStorage.setItem("is_main_admin", "true");
-    sessionStorage.removeItem("is_demo_mode");
-    localStorage.removeItem("is_demo_mode");
-
-    unlockSystemSilently(true);
-    if (typeof showFloatingToast === 'function') {
-      showFloatingToast("🔓 Counter unlocked successfully!", 2500);
-    }
-  } else {
-    if (lockCard) {
-      lockCard.classList.remove("shake-animation");
-      void lockCard.offsetWidth; // trigger reflow
-      lockCard.classList.add("shake-animation");
-    }
-    const attempt = AppSecurity.recordFailedAttempt("Quick PIN");
-    if (errBlock) {
-      if (attempt.lockoutSec > 0) {
-        const btn = document.getElementById("btn-pin-unlock");
-        AppSecurity.startLockoutCountdown(btn, errBlock);
-      } else {
-        errBlock.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> Invalid PIN! (Default: <strong>1234</strong>) [Attempt ${attempt.attempts}]`;
-        errBlock.classList.remove("hidden");
-      }
-    }
-    if (pinInput) {
-      pinInput.value = "";
-      pinInput.focus();
-    }
-  }
+  return false;
 };
 
 window.submitPasswordLogin = function(e) {
   if (e && e.preventDefault) e.preventDefault();
   const errBlock = document.getElementById("login-error-message");
-  const userInput = document.getElementById("login-username");
   const passInput = document.getElementById("login-password");
-  const rememberBox = document.getElementById("login-remember-me");
-  const lockCard = document.querySelector("#lock-screen-overlay .login-card");
-
-  const lockoutStatus = AppSecurity.isLockedOut();
-  if (lockoutStatus.locked) {
-    const btn = document.getElementById("btn-password-unlock");
-    AppSecurity.startLockoutCountdown(btn, errBlock);
-    return;
+  if (errBlock) {
+    errBlock.innerHTML = '<i class="fa-solid fa-shield-halved"></i> Legacy password login is disabled. Please click <strong>Sign in with Google</strong>.';
+    errBlock.classList.remove("hidden");
   }
-
-  const enteredUser = (userInput ? userInput.value : "").trim();
-  const enteredPass = (passInput ? passInput.value : "").trim();
-
-  if (!enteredPass) {
-    if (errBlock) {
-      errBlock.innerHTML = '<i class="fa-solid fa-triangle-exclamation"></i> Please enter your password.';
-      errBlock.classList.remove("hidden");
-    }
-    if (passInput) passInput.focus();
-    return;
+  if (passInput) passInput.value = "";
+  if (typeof showFloatingToast === 'function') {
+    showFloatingToast("🔒 Please sign in with Google to access the store.", "info", 3000);
   }
-
-  const sec = (typeof globalSettings !== 'undefined' && globalSettings.security) ? globalSettings.security : {};
-  const configuredUser = (sec.username || "kandukurijagan99@gmail.com").toLowerCase().trim();
-  const configuredPass = (sec.password || localStorage.getItem("master_password") || "").toString().trim();
-  const configuredPin = (sec.securityPin || "").toString().trim();
-
-  const normUser = enteredUser.toLowerCase();
-  let isMatch = false;
-  let userRole = "admin";
-  let userName = "Admin";
-  let userEmail = enteredUser || configuredUser;
-
-  // 1. Check against custom configured password
-  if (configuredPass && (enteredPass === configuredPass || enteredPass.toLowerCase() === configuredPass.toLowerCase())) {
-    isMatch = true;
-    userRole = "admin";
-    userName = "Administrator";
-  }
-  // 2. Check against default master passwords
-  else if (["admin123", "admin", "Aaryan@2026", "Aaryan@2024", "password", "123456"].includes(enteredPass)) {
-    isMatch = true;
-    userRole = "admin";
-    userName = "Jagan Kandukuri";
-  }
-  // 3. Check if entered password matches configured PIN
-  else if (configuredPin && enteredPass === configuredPin) {
-    isMatch = true;
-    userRole = "admin";
-    userName = "Cashier Admin";
-  }
-  // 4. Check staff / authorized users list
-  else if (typeof window.getAuthorizedUsersList === 'function') {
-    const list = window.getAuthorizedUsersList();
-    const staffMatch = list.find(u => {
-      const uEmail = (u.email || "").toLowerCase().trim();
-      const uPass = (u.password || "").toString().trim();
-      return (uEmail === normUser || normUser === "") && uPass && uPass === enteredPass;
-    });
-    if (staffMatch && String(staffMatch.status || "active").toLowerCase() === "active") {
-      isMatch = true;
-      userRole = staffMatch.role || "operator";
-      userName = staffMatch.name || staffMatch.email.split("@")[0];
-      userEmail = staffMatch.email;
-    }
-  }
-
-  if (isMatch) {
-    AppSecurity.recordSuccessfulLogin(enteredUser || "Admin", "Password Form");
-    if (errBlock) {
-      errBlock.classList.add("hidden");
-      errBlock.innerHTML = "";
-    }
-    if (passInput) passInput.value = "";
-
-    if (rememberBox && rememberBox.checked) {
-      localStorage.setItem("remember_me", "true");
-      localStorage.setItem("last_logged_in_email", userEmail);
-    }
-
-    sessionStorage.setItem("current_user_email", userEmail);
-    sessionStorage.setItem("current_user_name", userName);
-    sessionStorage.setItem("current_user_role", userRole);
-    if (userRole === "admin") {
-      sessionStorage.setItem("is_main_admin", "true");
-    }
-    sessionStorage.removeItem("is_demo_mode");
-    localStorage.removeItem("is_demo_mode");
-
-    unlockSystemSilently(true);
-    if (typeof showFloatingToast === 'function') {
-      showFloatingToast(`✅ Welcome back, ${userName}!`, 2500);
-    }
-  } else {
-    if (lockCard) {
-      lockCard.classList.remove("shake-animation");
-      void lockCard.offsetWidth;
-      lockCard.classList.add("shake-animation");
-    }
-    const attempt = AppSecurity.recordFailedAttempt("Password Form");
-    if (errBlock) {
-      if (attempt.lockoutSec > 0) {
-        const btn = document.getElementById("btn-password-unlock");
-        AppSecurity.startLockoutCountdown(btn, errBlock);
-      } else {
-        errBlock.innerHTML = `<i class="fa-solid fa-triangle-exclamation"></i> Incorrect credentials! (Default: <strong>admin / admin123</strong>) [Attempt ${attempt.attempts}]`;
-        errBlock.classList.remove("hidden");
-      }
-    }
-    if (passInput) {
-      passInput.value = "";
-      passInput.focus();
-    }
-  }
+  return false;
 };
 
 window.unlockInDemoMode = function() {
@@ -25244,7 +25133,7 @@ window.importDataFromMasterExcel = async function(event) {
       try {
         ["deleted_party_ids", "deleted_invoice_ids", "cancelled_invoices",
          "database_history_cleared", "database_history_cleared_at",
-         "products_cleared", "deleted_product_ids", "deleted_customer_ids",
+         "products_cleared", "deleted_product_ids",
          "turbo_outbox_queue"].forEach(k => {
           localStorage.removeItem(k);
           try { sessionStorage.removeItem(k); } catch(e){}
@@ -26061,7 +25950,6 @@ window.importDataBackupJSON = function(event) {
           localStorage.removeItem("deleted_invoice_ids");
           localStorage.removeItem("cancelled_invoices");
           localStorage.removeItem("deleted_product_ids");
-          localStorage.removeItem("deleted_customer_ids");
           localStorage.removeItem("turbo_outbox_queue");
         } catch(err) {}
 
@@ -27501,7 +27389,7 @@ window.executeEnterpriseImportAction = async function() {
     try {
       ["deleted_party_ids", "deleted_invoice_ids", "cancelled_invoices",
        "database_history_cleared", "database_history_cleared_at",
-       "products_cleared", "deleted_product_ids", "deleted_customer_ids"].forEach(k => {
+       "products_cleared", "deleted_product_ids"].forEach(k => {
         localStorage.removeItem(k);
       });
       window.databaseHistoryClearedAt = 0;
