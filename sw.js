@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.70.0-native-wa-share';
+const CACHE_NAME = 'aaryan-aqua-v5.71.0-client-mail';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

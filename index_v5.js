@@ -20623,7 +20623,7 @@ function loadSettingsFields() {
   }
   const backupClientEmailInput = document.getElementById('backup-client-email');
   if (backupClientEmailInput) {
-    backupClientEmailInput.value = globalSettings.backupSchedule?.clientEmail || "";
+    backupClientEmailInput.value = globalSettings.backupSchedule?.clientEmail || "manasakokkiligadda11@gmail.com";
   }
   const backupFreqEl = document.getElementById('backup-schedule-frequency');
   if (backupFreqEl && globalSettings.backupSchedule?.frequency) {
