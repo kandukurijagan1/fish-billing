@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.98.0-hide-mode-badge';
+const CACHE_NAME = 'aaryan-aqua-v5.99.0-customers-intel';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

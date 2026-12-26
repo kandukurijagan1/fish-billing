@@ -7548,6 +7548,9 @@ window.switchTab = function(tabName) {
   if (tabName === "billing" && typeof window.renderRecentBillingSuggestions === "function") {
     setTimeout(() => { try { window.renderRecentBillingSuggestions(); } catch (_) {} }, 0);
   }
+  if (tabName === "customers" && typeof window.renderCustomersIntelligencePanel === "function") {
+    setTimeout(() => { try { window.renderCustomersIntelligencePanel(); } catch (_) {} }, 0);
+  }
   // Customer role restriction
   if (currentRole === "customer" && ["billing", "products", "parties", "reports", "settings"].includes(tabName)) {
     if (typeof showFloatingToast === 'function') {
@@ -13514,6 +13517,109 @@ window.generateAndPrintThermal = function(btnEl) {
 let lastSavedInvoiceRecord = null;
 let invoiceModalAutoTimer = null;
 let invoiceModalAutoRemaining = 3;
+
+window.setCustomerCreditLimit = function(custKey, custName) {
+  let limits = {};
+  try { limits = JSON.parse(localStorage.getItem("aaryan_credit_limits") || "{}"); } catch (_) {}
+  const cur = limits[custKey] || "";
+  const val = prompt(`Set credit limit (₹) for ${custName} (leave blank to clear):`, cur);
+  if (val === null) return;
+  const num = Number(String(val).replace(/[^\d.]/g, ""));
+  if (!val.trim() || !isFinite(num) || num <= 0) delete limits[custKey];
+  else limits[custKey] = num;
+  try { localStorage.setItem("aaryan_credit_limits", JSON.stringify(limits)); } catch (_) {}
+  window.renderCustomersIntelligencePanel();
+};
+
+window.renderCustomersIntelligencePanel = function() {
+  const host = document.getElementById("customers-intelligence-panel");
+  if (!host || !Array.isArray(invoicesDb)) return;
+  let limits = {};
+  try { limits = JSON.parse(localStorage.getItem("aaryan_credit_limits") || "{}"); } catch (_) {}
+
+  const now = Date.now();
+  let aging0 = 0, aging15 = 0, aging30 = 0;
+  const byCust = new Map();
+
+  invoicesDb.forEach(inv => {
+    if (!inv || inv.is_deleted || inv.isDeleted) return;
+    if (inv.is_cancelled || inv.isCancelled || inv.cancelled || inv.details?.is_cancelled || inv.details?.isCancelled || inv.details?.cancelled) return;
+    if (/cancel/i.test(String(inv.status || inv.paymentStatus || inv.details?.status || ""))) return;
+    const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
+    if (isEst) return;
+    const b = inv.details?.buyer || inv.details?.consignee || {};
+    const name = String(b.name || inv.customerName || "Customer").trim();
+    const key = name.toLowerCase();
+    const phone = String(b.phone || inv.phone || "").replace(/\D/g, "");
+    const payInfo = typeof getInvoicePaidAndBalance === "function" ? getInvoicePaidAndBalance(inv) : { total: Number(inv.total || 0), paid: Number(inv.paidAmount || 0), balance: Math.max(0, Number(inv.balanceDue || 0)) };
+    const total = Number(payInfo.total || inv.total || 0) || 0;
+    const paid = Number(payInfo.paid || inv.paidAmount || 0) || 0;
+    const bal = Math.max(0, Number(payInfo.balance || 0) || 0);
+
+    if (bal > 0) {
+      const dt = new Date(inv.invoiceDate || inv.date || inv.created_at || now).getTime();
+      const days = Math.max(0, Math.floor((now - (isNaN(dt) ? now : dt)) / 86400000));
+      if (days <= 15) aging0 += bal;
+      else if (days <= 30) aging15 += bal;
+      else aging30 += bal;
+    }
+
+    const cur = byCust.get(key) || { key, name, phone, billed: 0, paid: 0, balance: 0, orders: 0 };
+    if (!cur.phone && phone) cur.phone = phone;
+    cur.billed += total;
+    cur.paid += paid;
+    cur.balance += bal;
+    cur.orders += 1;
+    byCust.set(key, cur);
+  });
+
+  const all = Array.from(byCust.values());
+  const topDue = all.filter(c => c.balance > 0).sort((a, b) => b.balance - a.balance).slice(0, 5);
+  const topCusts = all.slice().sort((a, b) => b.billed - a.billed).slice(0, 5);
+  const fmt = (n) => (typeof formatCurrency === "function" ? formatCurrency(n) : Number(n || 0).toFixed(2));
+
+  host.innerHTML = `
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin-bottom:12px;">
+      <div style="background:#f0fdf4;border:1px solid #bbf7d0;border-radius:10px;padding:10px 12px;">
+        <div style="font-size:11px;font-weight:700;color:#166534;">DUE 0–15 DAYS</div>
+        <div style="font-size:17px;font-weight:800;color:#14532d;">₹ ${fmt(aging0)}</div>
+      </div>
+      <div style="background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:10px 12px;">
+        <div style="font-size:11px;font-weight:700;color:#92400e;">DUE 16–30 DAYS</div>
+        <div style="font-size:17px;font-weight:800;color:#78350f;">₹ ${fmt(aging15)}</div>
+      </div>
+      <div style="background:#fef2f2;border:1px solid #fecaca;border-radius:10px;padding:10px 12px;">
+        <div style="font-size:11px;font-weight:700;color:#991b1b;">OVERDUE 30+ DAYS</div>
+        <div style="font-size:17px;font-weight:800;color:#7f1d1d;">₹ ${fmt(aging30)}</div>
+      </div>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+      <div style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;">
+        <div style="font-size:12px;font-weight:800;color:#0f172a;margin-bottom:8px;">Highest Pending &amp; Reminders</div>
+        ${topDue.length ? topDue.map(c => {
+          const lim = Number(limits[c.key] || 0);
+          const over = lim > 0 && c.balance > lim;
+          const waPhone = c.phone.length === 10 ? "91" + c.phone : c.phone;
+          const msg = encodeURIComponent(`*AARYAN AQUA NEEDS*\nDear ${c.name} Garu,\nFriendly reminder: your pending balance is ₹${fmt(c.balance)}.\nThank you!`);
+          return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid #f1f5f9;font-size:12.5px;">
+            <div><strong>${escapeHtml(c.name)}</strong>${over ? ` <span style="background:#fee2e2;color:#991b1b;font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;">Over Limit</span>` : ""}<br><span style="color:#b91c1c;font-weight:700;">₹ ${fmt(c.balance)}</span>${lim ? ` <span style="color:#64748b;font-size:11px;">/ Limit ₹${fmt(lim)}</span>` : ""}</div>
+            <div style="display:flex;gap:4px;">
+              <button type="button" onclick="setCustomerCreditLimit('${escapeHtml(c.key).replace(/'/g, "\\'")}','${escapeHtml(c.name).replace(/'/g, "\\'")}')" style="border:1px solid #cbd5e1;background:#f8fafc;border-radius:6px;padding:4px 7px;font-size:11px;cursor:pointer;" title="Set Credit Limit">Limit</button>
+              ${waPhone.length >= 11 ? `<a href="https://wa.me/${waPhone}?text=${msg}" target="_blank" rel="noopener noreferrer" style="background:#16a34a;color:#fff;border-radius:6px;padding:4px 8px;font-size:11px;text-decoration:none;font-weight:700;">WhatsApp</a>` : ""}
+            </div>
+          </div>`;
+        }).join("") : `<div style="font-size:12px;color:#64748b;">No pending balances 🎉</div>`}
+      </div>
+      <div style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px;">
+        <div style="font-size:12px;font-weight:800;color:#0f172a;margin-bottom:8px;">Top Customers (Leaderboard)</div>
+        ${topCusts.length ? topCusts.map((c, idx) => `<div style="display:flex;align-items:center;justify-content:space-between;padding:6px 0;border-bottom:1px solid #f1f5f9;font-size:12.5px;">
+          <span><strong>#${idx + 1} ${escapeHtml(c.name)}</strong> <span style="color:#64748b;font-size:11px;">(${c.orders} bills)</span></span>
+          <span style="text-align:right;font-weight:700;color:#0f766e;">₹ ${fmt(c.billed)}</span>
+        </div>`).join("") : `<div style="font-size:12px;color:#64748b;">No invoices yet.</div>`}
+      </div>
+    </div>
+  `;
+};
 
 window.renderRecentBillingSuggestions = function() {
   const custBar = document.getElementById("recent-customers-bar");
