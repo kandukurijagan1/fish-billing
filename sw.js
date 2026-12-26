@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.102.0-server-payment-receipts';
+const CACHE_NAME = 'aaryan-aqua-v5.103.0-hydrate-payment-receipts';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
