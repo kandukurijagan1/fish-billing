@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.86.0-atomic-promise-chain';
+const CACHE_NAME = 'aaryan-aqua-v5.87.0-explicit-sync-states';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
