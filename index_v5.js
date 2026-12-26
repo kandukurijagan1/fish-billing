@@ -14553,25 +14553,16 @@ function generateWhatsAppInvoiceMessage(details, isOwnerCopy = false) {
     msg += `✅ *Payment Status:* FULLY PAID (₹ ${formatCurrency(total)})\n`;
   } else {
     msg += `💵 *Amount Paid:* ₹ ${formatCurrency(paid)}\n`;
-    msg += `🔴 *Pending Balance Due:* ₹ ${formatCurrency(balance)}\n\n`;
-
-    // 1-Click UPI Payment Link
-    const realUpi = (globalSettings.upiId || globalSettings.bank?.upi || (isDemo ? "demo@upi" : "7386262139@upi")).trim();
-    const upiLink = `upi://pay?pa=${realUpi}&pn=${encodeURIComponent(companyName.replace(/[^a-zA-Z0-9 ]/g, ''))}&am=${balance.toFixed(2)}&cu=INR&tn=Bill${String(invNo).replace(/[^a-zA-Z0-9]/g, '')}`;
-    msg += `⚡ *1-Click Instant UPI Payment Link (GPay / PhonePe / Paytm / BHIM):*\n${upiLink}\n\n`;
-    msg += `🏦 *UPI ID:* ${realUpi}\n`;
-    if (globalSettings.bank && globalSettings.bank.accountNo) {
-      msg += `🏛️ *Direct Bank Transfer:* ${globalSettings.bank.name || 'State Bank of India'} | A/C: ${globalSettings.bank.accountNo} | IFSC: ${globalSettings.bank.ifsc || 'SBIN0000911'}\n`;
-    }
+    msg += `🔴 *Pending Balance Due:* ₹ ${formatCurrency(balance)}\n`;
   }
   msg += `-----------------------------------\n`;
 
   if (itemsText) msg += itemsText;
 
-  msg += `🔗 *View Official Digital Receipt & Details:*\n${verifyUrl}\n`;
   if (onlinePdfUrl && typeof onlinePdfUrl === 'string' && onlinePdfUrl.startsWith('http') && !onlinePdfUrl.includes('localhost')) {
-    msg += `📥 *Download Official PDF Invoice:*\n${onlinePdfUrl}\n`;
+    msg += `📥 *Download Official PDF Invoice (Google Drive):*\n${onlinePdfUrl}\n`;
   }
+  msg += `🔗 *View Official Digital Receipt & Details:*\n${verifyUrl}\n`;
   msg += `-----------------------------------\n`;
   msg += `📞 *Helpline / Support:* ${companyMobile}\n`;
   msg += `Thank you for your valuable business! Have a wonderful day ahead! 🙏✨`;
