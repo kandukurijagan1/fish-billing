@@ -14871,3 +14871,29 @@ body.demo-mode-active .demo-billing-message-card {
     white-space: nowrap !important;
   }
 }
+
+/* Ensure Invoice History ? actions dropdown always renders above neighboring rows & buttons */
+#view-history tr:has(.action-dropdown.open),
+#view-history tr:has(.dropdown.open),
+#view-history tr:has(.action-dropdown-menu.show),
+#view-history tr:has(.dropdown-menu.show),
+#view-history tr:has(.action-more-menu.show),
+#view-history tr:focus-within {
+  position: relative;
+  z-index: 999 !important;
+}
+#view-history td:last-child {
+  overflow: visible !important;
+}
+#view-history .action-dropdown-menu,
+#view-history .dropdown-menu,
+#view-history .action-more-menu,
+#view-history .dropdown-content {
+  z-index: 10000 !important;
+}
+#view-history .table-responsive,
+#view-history .table-container {
+  overflow-x: auto;
+  overflow-y: visible !important;
+  padding-bottom: 120px;
+}
