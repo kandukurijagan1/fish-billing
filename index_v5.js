@@ -4168,7 +4168,6 @@ window.triggerDatabaseSync = async function(forceReload = false) {
       if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
       if (typeof calculateSummaryAndTable === 'function') calculateSummaryAndTable();
       if (typeof autoSuggestInvoiceNo === 'function') autoSuggestInvoiceNo();
-      if (typeof renderFrequentProductsBar === 'function') renderFrequentProductsBar();
     }
 
     window.lastSyncTimeMs = Date.now();
@@ -4322,7 +4321,6 @@ window.hydrateFromSnapshot = function(data) {
     if (typeof updateDashboardOverview === 'function') updateDashboardOverview();
     if (typeof calculateSummaryAndTable === 'function') calculateSummaryAndTable();
     if (typeof autoSuggestInvoiceNo === 'function') autoSuggestInvoiceNo();
-    if (typeof renderFrequentProductsBar === 'function') renderFrequentProductsBar();
   }
 };
 
@@ -5192,7 +5190,6 @@ window.loginAsFreeViewer = function(customData = {}) {
   if (typeof renderRecentInvoicesTable === 'function') renderRecentInvoicesTable();
   if (typeof renderCustomerLedgerSummary === 'function') renderCustomerLedgerSummary();
   if (typeof renderCustomersDirectoryView === 'function') renderCustomersDirectoryView();
-  if (typeof renderFrequentProductsBar === 'function') renderFrequentProductsBar();
   if (typeof populateBillingSelectors === 'function') populateBillingSelectors();
 
   // Switch directly to GST Billing view
@@ -7175,9 +7172,6 @@ window.switchTab = function(tabName) {
     }
   } else if (tabName === 'billing') {
     populateBillingSelectors();
-    if (typeof renderFrequentProductsBar === 'function') {
-      renderFrequentProductsBar();
-    }
     if (!currentInvoice.invoiceNo) {
       autoSuggestInvoiceNo();
     }
@@ -8496,50 +8490,6 @@ function bindBillingFormInputs() {
 
   window.closeKeyboardShortcutsModal = function() {
     window.hideAppModal("keyboard-shortcuts-modal");
-  };
-
-  // --- FREQUENT PRODUCTS QUICK-ADD BAR ---
-  window.renderFrequentProductsBar = function() {
-    const chipsContainer = document.getElementById("frequent-products-chips");
-    if (!chipsContainer) return;
-
-    // Calculate product frequency across all invoices
-    const freqMap = new Map();
-    (invoicesDb || []).forEach(inv => {
-      const items = inv.items || inv.details?.items || [];
-      items.forEach(it => {
-        const key = (it.productId || it.description || '').trim().toLowerCase();
-        if (key) {
-          freqMap.set(key, (freqMap.get(key) || 0) + (parseFloat(it.quantity) || 1));
-        }
-      });
-    });
-
-    // Score products
-    const rankedProducts = (productsDb || []).slice().sort((a, b) => {
-      const scoreA = freqMap.get(String(a.id || '').toLowerCase()) || freqMap.get(String(a.description || '').trim().toLowerCase()) || 0;
-      const scoreB = freqMap.get(String(b.id || '').toLowerCase()) || freqMap.get(String(b.description || '').trim().toLowerCase()) || 0;
-      return scoreB - scoreA;
-    }).slice(0, 8);
-
-    if (rankedProducts.length === 0) {
-      chipsContainer.innerHTML = `<span style="font-size: 11px; color: #94a3b8; padding: 4px 0;">Add catalog products to see quick-add chips here.</span>`;
-      return;
-    }
-
-    chipsContainer.innerHTML = rankedProducts.map(p => {
-      const rate = formatCurrency(p.rate || 0);
-      const stock = p.stock !== undefined ? parseInt(p.stock, 10) : 0;
-      const stockText = stock > 0 ? `${stock} left` : 'Out of stock';
-      return `
-        <div class="frequent-chip" onclick="quickAddProductToBill('${p.id}')" title="1-Tap Add: ${p.description} (₹${rate})">
-          <i class="fa-solid fa-plus text-teal"></i>
-          <span>${p.description}</span>
-          <span class="chip-price">₹${rate}</span>
-          <span class="chip-stock">${stockText}</span>
-        </div>
-      `;
-    }).join('');
   };
 
   window.quickAddProductToBill = function(prodId) {
