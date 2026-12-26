@@ -13476,7 +13476,10 @@ window.openQuickRecordPayment = function() {
   }, 60);
 };
 
-window.updateInvoiceSuccessSyncStatus = function(status) {
+window.updateInvoiceSuccessSyncStatus = function(status, invoiceId) {
+  if (invoiceId && lastSavedInvoiceRecord && String(lastSavedInvoiceRecord.id || lastSavedInvoiceRecord.invoiceNo) !== String(invoiceId)) {
+    return;
+  }
   const syncEl = document.getElementById("modal-success-sync-status");
   if (!syncEl) return;
   if (status === "confirmed") {
@@ -17582,12 +17585,14 @@ window.filterInvoicesByStatus = async function() {
   if (statusFilter === "Outstanding") {
     filtered = filtered.filter(inv => {
       if (!inv) return false;
-      if (inv.is_deleted === true || inv.isDeleted === true) return false;
+      if (inv.is_deleted === true || inv.isDeleted === true || inv.details?.is_deleted === true || inv.details?.isDeleted === true) return false;
+      if (inv.is_cancelled === true || inv.isCancelled === true || inv.cancelled === true || inv.details?.is_cancelled === true || inv.details?.isCancelled === true || inv.details?.cancelled === true) return false;
       const rawStatus = String(inv.status || inv.paymentStatus || inv.details?.status || inv.details?.paymentStatus || "");
       if (/cancel/i.test(rawStatus)) return false;
       const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").replace(/^#/, "").toUpperCase().startsWith("EST-"));
       if (isEst) return false;
       const payInfo = getInvoicePaidAndBalance(inv);
+      if (/cancel/i.test(String(payInfo?.status || ""))) return false;
       const bal = Number(payInfo?.balance ?? 0);
       if (!isFinite(bal) || bal <= 0) return false;
       return payInfo.status === "Unpaid" || payInfo.status === "Partial";
