@@ -807,6 +807,43 @@
       }
     },
 
+    async uploadInvoicePdf(invoiceNo, pdfBase64) {
+      if (isDemoActive()) return { ok: false, isDemo: true };
+      const sb = initClient();
+      if (!sb || !sb.storage || !invoiceNo || !pdfBase64) {
+        return { ok: false, error: { message: "Storage not configured" } };
+      }
+      try {
+        const cleanB64 = String(pdfBase64).replace(/^data:[^;]+;base64,/, "").replace(/\s+/g, "");
+        const binaryStr = atob(cleanB64);
+        const bytes = new Uint8Array(binaryStr.length);
+        for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+        const blob = new Blob([bytes], { type: "application/pdf" });
+        const safeNo = String(invoiceNo).replace(/[^a-zA-Z0-9_-]/g, "_");
+        const filePath = `invoices/Invoice_${safeNo}.pdf`;
+
+        const { error: upErr } = await sb.storage
+          .from("invoice-pdfs")
+          .upload(filePath, blob, { contentType: "application/pdf", upsert: true });
+        if (upErr) {
+          console.warn("[Supabase Storage] PDF upload note:", upErr.message || upErr);
+          return { ok: false, error: upErr };
+        }
+
+        // Create a 30-day signed download URL so customers can download directly without exposing the bucket publicly
+        const { data: signedData, error: signErr } = await sb.storage
+          .from("invoice-pdfs")
+          .createSignedUrl(filePath, 60 * 60 * 24 * 30);
+        if (signErr || !signedData?.signedUrl) {
+          return { ok: false, error: signErr || { message: "Signed URL unavailable" } };
+        }
+        return { ok: true, url: signedData.signedUrl, path: filePath };
+      } catch (err) {
+        console.warn("[Supabase Storage] PDF upload exception:", err?.message || err);
+        return { ok: false, error: err };
+      }
+    },
+
     async verifyInvoiceToken(token) {
       const sb = initClient();
       const cleanToken = String(token || "").trim();
