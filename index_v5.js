@@ -22301,6 +22301,11 @@ window.initSupabaseAuthListener = function() {
       if (typeof triggerDatabaseSync === 'function') {
         triggerDatabaseSync(true);
       }
+    } else if (authCheck && authCheck.role === 'viewer' && !authCheck.error) {
+      // Active Customer / Viewer account (not suspended): keep signed in as View-Only Demo Mode on both login and reload!
+      if (typeof window.loginAsFreeViewer === 'function') {
+        window.loginAsFreeViewer({ email: normEmail, name: displayName });
+      }
     } else if (loginPending && typeof window.loginAsFreeViewer === 'function') {
       // Allow unknown Google accounts into View-Only Demo Mode on an explicit sign-in!
       window.loginAsFreeViewer({ email: normEmail, name: displayName });
