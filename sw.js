@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.52.0-excel-atomic';
+const CACHE_NAME = 'aaryan-aqua-v5.53.0-mobile-fit';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

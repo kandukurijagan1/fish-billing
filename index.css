@@ -14353,3 +14353,225 @@ body.demo-mode-active .demo-billing-message-card {
   }
 }
 
+
+
+/* ============================================================================
+   MOBILE-FIT CONSOLIDATION LAYER (v5.5.24 — All Sections 320px–768px)
+   Ensures zero horizontal overflow, clean wrapping, readable touch targets,
+   and single-column stacking across Login, Topbar, Dashboard, GST Billing,
+   Invoice History, Products, Parties, Customers, Reports, Settings & Modals.
+   ============================================================================ */
+@media screen and (max-width: 768px) {
+  html,
+  body,
+  .dashboard-wrapper,
+  .main-content,
+  .content-body,
+  .section-view,
+  .view-section,
+  .tab-content {
+    max-width: 100vw !important;
+    overflow-x: hidden !important;
+    box-sizing: border-box !important;
+  }
+
+  .main-content {
+    padding: 10px 10px 76px 10px !important;
+    width: 100% !important;
+  }
+
+  /* 1. Top Header / Status Pills / Action Buttons */
+  .top-header,
+  .topbar,
+  .header-bar,
+  .header-actions,
+  .top-bar-right,
+  .status-pills-row,
+  .header-status-group {
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+    max-width: 100% !important;
+  }
+
+  .top-header {
+    padding: 10px 12px !important;
+    height: auto !important;
+    min-height: 0 !important;
+  }
+
+  .top-header h1,
+  .page-title {
+    font-size: 18px !important;
+    line-height: 1.25 !important;
+    word-break: break-word !important;
+  }
+
+  /* 2. Dashboard KPI Cards & Charts */
+  .kpi-grid,
+  .dashboard-stats-grid,
+  .stats-grid,
+  .metrics-grid,
+  .charts-grid,
+  .dashboard-grid {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 10px !important;
+  }
+
+  .charts-grid,
+  .dashboard-grid,
+  .two-col-grid,
+  .analytics-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .kpi-card,
+  .stat-card,
+  .card,
+  .panel {
+    min-width: 0 !important;
+    max-width: 100% !important;
+    padding: 12px !important;
+  }
+
+  /* 3. GST Billing Layout (Form + Summary Stack Cleanly) */
+  .billing-grid,
+  .billing-layout,
+  .invoice-form-grid,
+  .invoice-workspace,
+  .form-row,
+  .form-grid,
+  .party-select-grid,
+  .commercial-grid {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 10px !important;
+    width: 100% !important;
+  }
+
+  .summary-panel,
+  .billing-summary,
+  .sticky-summary {
+    position: static !important;
+    top: auto !important;
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  /* Prevent iOS Safari auto-zoom on input focus */
+  input[type="text"],
+  input[type="number"],
+  input[type="email"],
+  input[type="password"],
+  input[type="tel"],
+  input[type="date"],
+  input[type="search"],
+  select,
+  textarea {
+    font-size: 16px !important;
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  /* 4. Filter Bars & Toolbars (History, Products, Parties, Customers, Reports) */
+  .table-toolbar,
+  .filter-bar,
+  .history-toolbar,
+  .products-toolbar,
+  .parties-toolbar,
+  .settings-actions,
+  .action-buttons-row,
+  .btn-group {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+    width: 100% !important;
+  }
+
+  .table-toolbar input,
+  .table-toolbar select,
+  .filter-bar input,
+  .filter-bar select,
+  .history-toolbar input,
+  .history-toolbar select {
+    flex: 1 1 100% !important;
+    min-width: 0 !important;
+  }
+
+  /* 5. All Data Tables: Smooth Horizontal Touch Scrolling */
+  .table-responsive,
+  .table-container,
+  .data-table-wrapper,
+  .history-table-wrap,
+  .invoice-items-wrap,
+  .user-manager-table-wrap,
+  .card > table,
+  .panel > table {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+  }
+
+  table {
+    max-width: none !important;
+  }
+
+  th,
+  td {
+    white-space: nowrap;
+    padding: 8px 10px !important;
+    font-size: 13px !important;
+  }
+
+  /* 6. Modals & Overlays Fit Inside Small Screens */
+  .modal-content,
+  .modal-dialog,
+  .modal-card,
+  .modal-box,
+  .login-card,
+  .auth-card {
+    width: calc(100vw - 20px) !important;
+    max-width: calc(100vw - 20px) !important;
+    max-height: calc(100dvh - 24px) !important;
+    overflow-y: auto !important;
+    margin: 12px auto !important;
+    box-sizing: border-box !important;
+    padding: 16px !important;
+  }
+
+  /* 7. Toasts Never Overflow Right Edge */
+  .floating-toast,
+  #toast-container,
+  .toast-container {
+    left: 10px !important;
+    right: 10px !important;
+    max-width: calc(100vw - 20px) !important;
+    width: auto !important;
+  }
+
+  /* 8. Settings User Access Table Cards & Forms */
+  .settings-grid,
+  .settings-section-grid,
+  .company-details-grid {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 10px !important;
+  }
+
+  /* 9. Touch-friendly primary buttons */
+  button,
+  .btn {
+    min-height: 36px;
+  }
+}
+
+@media screen and (max-width: 420px) {
+  .kpi-grid,
+  .dashboard-stats-grid,
+  .stats-grid,
+  .metrics-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
