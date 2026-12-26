@@ -16066,29 +16066,52 @@ async function generateInvoicePdfBlob(details) {
     reader.readAsDataURL(blob);
   });
 
-  // Upload PDF to Google Drive and wait briefly (up to 10s) so the Drive link is ready for WhatsApp!
+  // Dual PDF Upload: Save to BOTH Supabase Storage (fast signed link) AND Google Drive (permanent archive) in parallel!
   let uploadedUrl = details.pdfUrl || details.googleDriveUrl || details.viewUrl || null;
   if (!uploadedUrl) {
     try {
-      const uploadPromise = uploadInvoicePdfToGoogleDrive(details, pdfBase64).then((url) => {
-        if (url) {
-          details.pdfUrl = url;
-          if (details.details) details.details.pdfUrl = url;
-          const idx = Array.isArray(invoicesDb) ? invoicesDb.findIndex(i => i && (i.id === details.id || String(i.invoiceNo) === String(details.invoiceNo))) : -1;
-          if (idx > -1) {
-            invoicesDb[idx].pdfUrl = url;
-            if (invoicesDb[idx].details) invoicesDb[idx].details.pdfUrl = url;
-            try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch (e) {}
-          }
+      const savePdfUrl = (url, sourceLabel) => {
+        if (!url) return null;
+        details.pdfUrl = url;
+        if (details.details) details.details.pdfUrl = url;
+        if (sourceLabel === "supabase") details.supabasePdfUrl = url;
+        if (sourceLabel === "gdrive") details.googleDriveUrl = url;
+        const idx = Array.isArray(invoicesDb) ? invoicesDb.findIndex(i => i && (i.id === details.id || String(i.invoiceNo) === String(details.invoiceNo))) : -1;
+        if (idx > -1) {
+          invoicesDb[idx].pdfUrl = invoicesDb[idx].pdfUrl || url;
+          if (sourceLabel === "supabase") invoicesDb[idx].supabasePdfUrl = url;
+          if (sourceLabel === "gdrive") invoicesDb[idx].googleDriveUrl = url;
+          if (invoicesDb[idx].details) invoicesDb[idx].details.pdfUrl = invoicesDb[idx].pdfUrl;
+          try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch (e) {}
         }
         return url;
-      });
-      uploadedUrl = await Promise.race([
-        uploadPromise,
-        new Promise(resolve => setTimeout(() => resolve(null), 10000))
-      ]);
+      };
+
+      const tasks = [];
+      if (window.SupabaseDB && typeof window.SupabaseDB.uploadInvoicePdf === "function") {
+        tasks.push(
+          window.SupabaseDB.uploadInvoicePdf(details.invoiceNo || details.id, pdfBase64)
+            .then(r => (r && r.ok && r.url) ? savePdfUrl(r.url, "supabase") : null)
+            .catch(() => null)
+        );
+      }
+      if (typeof uploadInvoicePdfToGoogleDrive === "function") {
+        tasks.push(
+          uploadInvoicePdfToGoogleDrive(details, pdfBase64)
+            .then(url => url ? savePdfUrl(url, "gdrive") : null)
+            .catch(() => null)
+        );
+      }
+
+      if (tasks.length > 0) {
+        const results = await Promise.race([
+          Promise.all(tasks),
+          new Promise(resolve => setTimeout(() => resolve([]), 10000))
+        ]);
+        uploadedUrl = (results || []).find(Boolean) || details.supabasePdfUrl || details.googleDriveUrl || details.pdfUrl || null;
+      }
     } catch (e) {
-      console.warn("Drive upload wait note:", e);
+      console.warn("Dual PDF upload wait note:", e);
     }
   }
 
