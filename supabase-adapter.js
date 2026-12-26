@@ -733,6 +733,75 @@
       }
     },
 
+    async fetchPaymentReceipts(invoiceId) {
+      if (isDemoActive()) return { ok: true, receipts: [], isDemo: true };
+      const sb = initClient();
+      const id = String(invoiceId || "").trim();
+      if (!sb || !id) return { ok: false, receipts: [] };
+      try {
+        const { data, error } = await sb
+          .from("payment_receipts")
+          .select("id, idempotency_key, invoice_id, amount, mode, reference, note, balance_after, status, recorded_by, created_at")
+          .eq("invoice_id", id)
+          .order("created_at", { ascending: true });
+        if (error) return { ok: false, receipts: [], error };
+        const receipts = (data || []).map(r => ({
+          id: r.id,
+          idempotencyKey: r.idempotency_key,
+          invoiceId: r.invoice_id,
+          amount: Number(r.amount || 0),
+          mode: r.mode || "UPI / QR",
+          reference: r.reference || "",
+          note: r.note || "",
+          balanceAfter: Number(r.balance_after || 0),
+          status: r.status || "",
+          recordedBy: r.recorded_by || "",
+          date: r.created_at,
+          timestamp: r.created_at
+        }));
+        return { ok: true, receipts };
+      } catch (err) {
+        return { ok: false, receipts: [], error: err };
+      }
+    },
+
+    async fetchCustomerPaymentReceipts(invoiceIds) {
+      if (isDemoActive()) return { ok: true, receiptsByInvoice: {}, isDemo: true };
+      const sb = initClient();
+      const ids = Array.isArray(invoiceIds) ? Array.from(new Set(invoiceIds.map(x => String(x || "").trim()).filter(Boolean))) : [];
+      if (!sb || ids.length === 0) return { ok: true, receiptsByInvoice: {} };
+      try {
+        const { data, error } = await sb
+          .from("payment_receipts")
+          .select("id, idempotency_key, invoice_id, amount, mode, reference, note, balance_after, status, recorded_by, created_at")
+          .in("invoice_id", ids)
+          .order("created_at", { ascending: true });
+        if (error) return { ok: false, receiptsByInvoice: {}, error };
+        const receiptsByInvoice = {};
+        (data || []).forEach(r => {
+          const invId = String(r.invoice_id || "");
+          if (!receiptsByInvoice[invId]) receiptsByInvoice[invId] = [];
+          receiptsByInvoice[invId].push({
+            id: r.id,
+            idempotencyKey: r.idempotency_key,
+            invoiceId: r.invoice_id,
+            amount: Number(r.amount || 0),
+            mode: r.mode || "UPI / QR",
+            reference: r.reference || "",
+            note: r.note || "",
+            balanceAfter: Number(r.balance_after || 0),
+            status: r.status || "",
+            recordedBy: r.recorded_by || "",
+            date: r.created_at,
+            timestamp: r.created_at
+          });
+        });
+        return { ok: true, receiptsByInvoice };
+      } catch (err) {
+        return { ok: false, receiptsByInvoice: {}, error: err };
+      }
+    },
+
     async updateInvoiceAtomic(invoiceId, inv, idempotencyKey = null) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
