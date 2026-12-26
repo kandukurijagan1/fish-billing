@@ -236,8 +236,7 @@
       } else {
         try { window.SupabaseDB.upsertInvoice(inv); } catch (e) {}
       }
-    }
-    if (typeof syncDatabaseToServer === "function") {
+    } else if (typeof syncDatabaseToServer === "function") {
       try { syncDatabaseToServer("invoices", inv); } catch (e) {}
     }
     if (typeof window.broadcastDatabaseMutation === "function") {
