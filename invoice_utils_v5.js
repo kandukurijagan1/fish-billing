@@ -15,7 +15,12 @@
       const resolvedQty = isNaN(qty) ? 0 : qty;
       const rate = parseFloat(item.rate !== undefined ? item.rate : item.price);
       const resolvedRate = isNaN(rate) ? 0 : rate;
-      const discount = parseFloat(item.discount);
+      const discount = parseFloat(
+        item.discount !== undefined ? item.discount :
+        (item.disc !== undefined ? item.disc :
+        (item.discountPercent !== undefined ? item.discountPercent :
+        (item.discPercent !== undefined ? item.discPercent : 0)))
+      );
       const resolvedDiscount = isNaN(discount) ? 0 : discount;
       const taxRate = parseFloat(item.taxRate !== undefined ? item.taxRate : (item.gstRate !== undefined ? item.gstRate : (item.gst !== undefined ? item.gst : 0)));
       const resolvedTaxRate = isNaN(taxRate) ? 0 : taxRate;
