@@ -105,7 +105,16 @@ if (!fs.existsSync(dataDir)) {
 // Companion API Authentication (Dual-mode: CSPRNG local token OR server-verified Supabase Auth JWT + active staff allowlist)
 const SUPABASE_AUTH_URL = String(process.env.SUPABASE_URL || 'https://ynlkftlvksptaxtpmhkg.supabase.co').replace(/\/+$/, '');
 const SUPABASE_AUTH_ANON_KEY = String(process.env.SUPABASE_ANON_KEY || 'sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A').trim();
+const COMPANION_ADMIN_ROLES = new Set(['super_admin', 'admin']);
 const COMPANION_STAFF_ROLES = new Set(['super_admin', 'admin', 'cashier', 'operator']);
+const COMPANION_ROUTE_PERMISSIONS = {
+  session_admin: COMPANION_ADMIN_ROLES,
+  activity_read: COMPANION_ADMIN_ROLES,
+  debug: COMPANION_ADMIN_ROLES,
+  messaging: COMPANION_STAFF_ROLES,
+  sync_read_write: COMPANION_STAFF_ROLES,
+  sync_delete: COMPANION_ADMIN_ROLES
+};
 const verifiedJwtCache = new Map();
 const tokenFilePath = path.join(dataDir, '.companion_token');
 
@@ -212,7 +221,7 @@ async function verifyCompanionRequest(req) {
   const supplied = extractCompanionToken(req);
   if (!supplied) return { valid: false };
   if (safeTokenEquals(supplied, COMPANION_API_TOKEN)) {
-    return { valid: true, method: 'companion_token', role: 'admin' };
+    return { valid: true, method: 'companion_token', role: 'super_admin' };
   }
   if (isLikelyJwt(supplied)) {
     return await verifySupabaseStaffJwt(supplied);
@@ -220,17 +229,27 @@ async function verifyCompanionRequest(req) {
   return { valid: false };
 }
 
-async function requireCompanionAuth(req, res, next) {
-  const auth = await verifyCompanionRequest(req);
-  if (!auth.valid) {
-    return res.status(401).json({
-      ok: false,
-      error: 'Unauthorized: Sign in as active staff (Supabase JWT) or supply a valid X-Companion-Token.'
-    });
-  }
-  req.companionAuth = auth;
-  next();
+function requireCompanionRole(allowedRolesSet) {
+  return async (req, res, next) => {
+    const auth = await verifyCompanionRequest(req);
+    if (!auth.valid) {
+      return res.status(401).json({
+        ok: false,
+        error: 'Unauthorized: Sign in as active staff (Supabase JWT) or supply a valid X-Companion-Token.'
+      });
+    }
+    if (!allowedRolesSet.has(String(auth.role || '').toLowerCase())) {
+      return res.status(403).json({
+        ok: false,
+        error: 'Forbidden: Your role does not have permission for this companion operation.'
+      });
+    }
+    req.companionAuth = auth;
+    next();
+  };
 }
+
+const requireCompanionAuth = requireCompanionRole(COMPANION_STAFF_ROLES);
 
 const authPath = path.join(__dirname, 'data', '.wwebjs_auth');
 const logsPath = path.join(__dirname, 'data', 'whatsapp_logs.json');
@@ -440,14 +459,24 @@ async function handlePairCodeRequest(rawPhone) {
   return null;
 }
 
-const PUBLIC_MQTT_HOSTS = ['broker.emqx.io', 'broker.hivemq.com', 'test.mosquitto.org'];
+function getAllowedMqttHosts() {
+  return String(process.env.MQTT_ALLOWED_HOSTS || '')
+    .split(',')
+    .map(h => h.trim().toLowerCase())
+    .filter(Boolean);
+}
+
 function isPrivateMqttBrokerUrl(rawUrl) {
   if (!rawUrl || typeof rawUrl !== 'string') return false;
+  const allowedHosts = getAllowedMqttHosts();
+  // Fail closed: require explicit host allowlist AND authenticated credentials AND encrypted TLS transport!
+  if (allowedHosts.length === 0) return false;
+  if (!process.env.MQTT_USERNAME || !process.env.MQTT_PASSWORD) return false;
   try {
     const parsed = new URL(rawUrl.trim());
-    if (!['mqtts:', 'wss:', 'mqtt:', 'ws:'].includes(parsed.protocol)) return false;
+    if (parsed.protocol !== 'mqtts:' && parsed.protocol !== 'wss:') return false;
     const host = parsed.hostname.toLowerCase();
-    return Boolean(host && !PUBLIC_MQTT_HOSTS.some(pub => host === pub || host.endsWith('.' + pub)));
+    return Boolean(host && allowedHosts.includes(host));
   } catch (_) {
     return false;
   }
@@ -522,8 +551,11 @@ function initMqttBridge() {
         retain: true
       }
     };
-    if (isPrivateBroker && process.env.MQTT_USERNAME) mqttOpts.username = process.env.MQTT_USERNAME;
-    if (isPrivateBroker && process.env.MQTT_PASSWORD) mqttOpts.password = process.env.MQTT_PASSWORD;
+    if (isPrivateBroker) {
+      mqttOpts.username = process.env.MQTT_USERNAME;
+      mqttOpts.password = process.env.MQTT_PASSWORD;
+      mqttOpts.rejectUnauthorized = true;
+    }
 
     mqttBridgeClient = mqtt.connect(broker, mqttOpts);
 
@@ -1233,8 +1265,16 @@ async function initClient(options = {}) {
 app.get('/api/whatsapp/status', async (req, res) => {
   const st = getStatus();
   const auth = await verifyCompanionRequest(req);
-  if (auth.valid) {
+  if (auth.valid && COMPANION_ADMIN_ROLES.has(String(auth.role || '').toLowerCase())) {
     return res.json(st);
+  }
+  if (auth.valid) {
+    // Non-admin staff (cashier/operator) can check connectivity without receiving QR codes, pairing codes, or phone info
+    return res.json({
+      status: st.status,
+      isReady: st.status === 'CONNECTED',
+      timestamp: Date.now()
+    });
   }
   // Unauthenticated callers receive minimal non-sensitive status only (no QR, pairingCode, or phone!)
   res.json({
@@ -1245,7 +1285,7 @@ app.get('/api/whatsapp/status', async (req, res) => {
   });
 });
 
-app.get('/api/whatsapp/events', requireCompanionAuth, (req, res) => {
+app.get('/api/whatsapp/events', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.session_admin), (req, res) => {
   const origin = req.headers.origin;
   const corsOrigin = isAllowedCorsOrigin(origin) ? (origin || '*') : ALLOWED_ORIGINS[0];
   res.writeHead(200, {
@@ -1263,19 +1303,19 @@ app.get('/api/whatsapp/events', requireCompanionAuth, (req, res) => {
   });
 });
 
-app.post('/api/whatsapp/connect', requireCompanionAuth, async (req, res) => {
+app.post('/api/whatsapp/connect', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.session_admin), async (req, res) => {
   const forceClean = req.body?.forceClean || false;
   initClient({ forceClean });
   res.json({ ok: true, message: 'Initialization started', ...getStatus() });
 });
 
-app.post('/api/whatsapp/refresh-qr', requireCompanionAuth, async (req, res) => {
+app.post('/api/whatsapp/refresh-qr', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.session_admin), async (req, res) => {
   console.log('🔄 Refreshing WhatsApp QR Code...');
   initClient({ forceClean: false });
   res.json({ ok: true, message: 'Refreshing QR code', ...getStatus() });
 });
 
-app.post('/api/whatsapp/pair-code', requireCompanionAuth, async (req, res) => {
+app.post('/api/whatsapp/pair-code', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.session_admin), async (req, res) => {
   const { phone } = req.body || {};
   if (!phone) return res.status(400).json({ ok: false, error: 'Phone number required' });
   try {
@@ -1289,18 +1329,18 @@ app.post('/api/whatsapp/pair-code', requireCompanionAuth, async (req, res) => {
   }
 });
 
-app.post('/api/whatsapp/disconnect', requireCompanionAuth, async (req, res) => {
+app.post('/api/whatsapp/disconnect', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.session_admin), async (req, res) => {
   await handleDisconnect();
   res.json({ ok: true });
 });
 
-app.post('/api/whatsapp/restart', requireCompanionAuth, async (req, res) => {
+app.post('/api/whatsapp/restart', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.session_admin), async (req, res) => {
   console.log('🔄 Restarting WhatsApp Bot engine with session preserved...');
   initClient({ forceRestart: true });
   res.json({ ok: true, message: 'Restarting WhatsApp engine with session preserved' });
 });
 
-app.post('/api/whatsapp/send-message', requireCompanionAuth, async (req, res) => {
+app.post('/api/whatsapp/send-message', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.messaging), async (req, res) => {
   const { phone, text } = req.body || {};
   if (status !== 'CONNECTED' || !client) {
     return res.status(503).json({ ok: false, error: 'WhatsApp Bot not connected' });
@@ -1317,7 +1357,7 @@ app.post('/api/whatsapp/send-message', requireCompanionAuth, async (req, res) =>
   }
 });
 
-app.post('/api/whatsapp/send-invoice', requireCompanionAuth, async (req, res) => {
+app.post('/api/whatsapp/send-invoice', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.messaging), async (req, res) => {
   const { phone, text, filename, pdfBase64, pdfUrl, caption } = req.body || {};
   if (status !== 'CONNECTED' || !client) {
     return res.status(503).json({ ok: false, error: 'WhatsApp Bot not connected' });
@@ -1376,11 +1416,11 @@ app.post('/api/whatsapp/send-invoice', requireCompanionAuth, async (req, res) =>
   res.status(500).json({ ok: false, error: lastErr ? lastErr.message : 'Failed to send WhatsApp invoice' });
 });
 
-app.get('/api/whatsapp/activity', requireCompanionAuth, (req, res) => {
+app.get('/api/whatsapp/activity', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.activity_read), (req, res) => {
   res.json(activityLogs);
 });
 
-app.get('/api/whatsapp/debug-inspect', requireCompanionAuth, async (req, res) => {
+app.get('/api/whatsapp/debug-inspect', requireCompanionRole(COMPANION_ROUTE_PERMISSIONS.debug), async (req, res) => {
   if (process.env.NODE_ENV === 'production') {
     return res.status(403).json({ ok: false, error: 'Debug endpoint disabled in production' });
   }
@@ -1515,6 +1555,9 @@ app.post('/api/sync/push', requireCompanionAuth, (req, res) => {
       safeWriteJsonFile(settingsPath, payload.settings);
     }
     if (action === 'delete_record') {
+      if (!COMPANION_ROUTE_PERMISSIONS.sync_delete.has(String(req.companionAuth?.role || '').toLowerCase())) {
+        return res.status(403).json({ ok: false, error: 'Forbidden: Only administrators may delete synced records.' });
+      }
       const recType = payload?.type || type;
       if (recType === 'invoice') {
         let invs = safeReadJsonFile(invoicesPath, []);

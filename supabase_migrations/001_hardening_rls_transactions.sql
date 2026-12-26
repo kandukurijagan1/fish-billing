@@ -408,7 +408,11 @@ begin
   returning last_number into v_next;
 
   v_prefix := case when v_series = 'EST' then 'EST-' else '' end;
-  return v_prefix || lpad(v_next::text, greatest(4, least(10, coalesce(p_pad, 4))), '0');
+  -- Note: PostgreSQL lpad() truncates strings longer than target width, so only pad when shorter!
+  return v_prefix || case
+    when length(v_next::text) >= greatest(4, least(10, coalesce(p_pad, 4))) then v_next::text
+    else lpad(v_next::text, greatest(4, least(10, coalesce(p_pad, 4))), '0')
+  end;
 end;
 $$;
 revoke all on function public.next_invoice_number(text, int) from public, anon;

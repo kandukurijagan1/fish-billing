@@ -57,15 +57,15 @@ async function test(name, fn) {
 
   await test('SEC-03/04: whatsapp-bot.js strips QR/pairingCode/phone from MQTT and requires timing-safe auth token on companion APIs', () => {
     const wb = rd('whatsapp-bot.js');
-    assert(wb.includes('function requireCompanionAuth('));
+    assert(wb.includes('function requireCompanionRole(') || wb.includes('function requireCompanionAuth('));
     assert(wb.includes('crypto.timingSafeEqual'));
     assert(wb.includes('mqttBridgeClient.publish(WA_STATUS_TOPIC, publicStatus'));
-    assert(wb.includes("app.post('/api/whatsapp/send-invoice', requireCompanionAuth"));
-    assert(wb.includes("app.post('/api/whatsapp/pair-code', requireCompanionAuth"));
-    assert(wb.includes("app.post('/api/whatsapp/disconnect', requireCompanionAuth"));
-    assert(wb.includes("app.post('/api/sync/push', requireCompanionAuth"));
-    assert(wb.includes("app.get('/api/sync/state', requireCompanionAuth"));
-    assert(wb.includes("app.get('/api/whatsapp/debug-inspect', requireCompanionAuth"));
+    assert(/app\.post\('\/api\/whatsapp\/send-invoice', requireCompanion(Auth|Role)/.test(wb));
+    assert(/app\.post\('\/api\/whatsapp\/pair-code', requireCompanion(Auth|Role)/.test(wb));
+    assert(/app\.post\('\/api\/whatsapp\/disconnect', requireCompanion(Auth|Role)/.test(wb));
+    assert(/app\.post\('\/api\/sync\/push', requireCompanion(Auth|Role)/.test(wb));
+    assert(/app\.get\('\/api\/sync\/state', requireCompanion(Auth|Role)/.test(wb));
+    assert(/app\.get\('\/api\/whatsapp\/debug-inspect', requireCompanion(Auth|Role)/.test(wb));
   });
 
   await test('SEC-08 (all 6 failed financial tests): rejects negative qty, discount >100%, negative payment, overpayment, tampered amount, and preserves negative profit', () => {
