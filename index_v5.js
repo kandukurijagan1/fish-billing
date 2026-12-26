@@ -13596,7 +13596,7 @@ window.renderRecentBillingSuggestions = function() {
     }
     prodBar.innerHTML = recentProds.length
       ? `<span style="font-size:11px;font-weight:700;color:#64748b;align-self:center;">Recent Products:</span>` +
-        recentProds.map(p => `<button type="button" class="btn btn-sm" style="padding:6px 12px;min-height:36px;font-size:12px;border-radius:999px;border:1px solid #bfdbfe;background:#eff6ff;color:#1e3a8a;cursor:pointer;" data-prod-id="${escapeHtml(p.id)}" data-prod-name="${escapeHtml(p.name)}" onclick="if(typeof selectProductById==='function'){selectProductById(this.dataset.prodId);}else{const inp=document.getElementById('bill-item-search')||document.getElementById('bill-item-name')||document.querySelector('[placeholder*=\"product\" i]');if(inp){inp.value=this.dataset.prodName;inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new Event('change',{bubbles:true}));inp.focus();}}">${escapeHtml(p.name)} • ₹${escapeHtml(String(p.price))} (${p.stock})</button>`).join("")
+        recentProds.map(p => `<button type="button" class="btn btn-sm" style="padding:6px 12px;min-height:36px;font-size:12px;border-radius:999px;border:1px solid #bfdbfe;background:#eff6ff;color:#1e3a8a;cursor:pointer;" data-prod-id="${escapeHtml(p.id)}" data-prod-name="${escapeHtml(p.name)}" onclick="if(typeof window.selectSmartProduct==='function'){window.selectSmartProduct(this.dataset.prodId);}else{const inp=document.getElementById('smart-product-search');if(inp){inp.value=this.dataset.prodName;inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new Event('change',{bubbles:true}));inp.focus();}}">${escapeHtml(p.name)} • ₹${escapeHtml(String(p.price))} (${p.stock})</button>`).join("")
       : "";
   }
 };
