@@ -14521,7 +14521,19 @@ body.demo-mode-active .demo-billing-message-card {
   #view-products table,
   #view-products tbody,
   #view-products tr,
-  #view-products td {
+  #view-products td,
+  #view-history table,
+  #view-history tbody,
+  #view-history tr,
+  #view-history td,
+  #view-customers table,
+  #view-customers tbody,
+  #view-customers tr,
+  #view-customers td,
+  #view-parties table,
+  #view-parties tbody,
+  #view-parties tr,
+  #view-parties td {
     display: block !important;
     width: 100% !important;
     max-width: 100% !important;
@@ -14529,7 +14541,10 @@ body.demo-mode-active .demo-billing-message-card {
     white-space: normal !important;
   }
 
-  #view-products tbody tr {
+  #view-products tbody tr,
+  #view-history tbody tr,
+  #view-customers tbody tr,
+  #view-parties tbody tr {
     padding: 12px !important;
     margin-bottom: 12px !important;
     border-radius: 12px !important;
@@ -14538,7 +14553,10 @@ body.demo-mode-active .demo-billing-message-card {
     overflow: hidden !important;
   }
 
-  #view-products tbody td {
+  #view-products tbody td,
+  #view-history tbody td,
+  #view-customers tbody td,
+  #view-parties tbody td {
     display: flex !important;
     align-items: center !important;
     justify-content: space-between !important;
@@ -14549,14 +14567,20 @@ body.demo-mode-active .demo-billing-message-card {
     text-align: right !important;
   }
 
-  #view-products tbody td > * {
+  #view-products tbody td > *,
+  #view-history tbody td > *,
+  #view-customers tbody td > *,
+  #view-parties tbody td > * {
     min-width: 0 !important;
     max-width: 100% !important;
     white-space: normal !important;
     word-break: break-word !important;
   }
 
-  #view-products tbody td::before {
+  #view-products tbody td::before,
+  #view-history tbody td::before,
+  #view-customers tbody td::before,
+  #view-parties tbody td::before {
     position: static !important;
     transform: none !important;
     width: auto !important;
@@ -14567,7 +14591,10 @@ body.demo-mode-active .demo-billing-message-card {
     margin-right: 12px !important;
   }
 
-  #view-products tbody td:last-child {
+  #view-products tbody td:last-child,
+  #view-history tbody td:last-child,
+  #view-customers tbody td:last-child,
+  #view-parties tbody td:last-child {
     justify-content: flex-end !important;
     flex-wrap: wrap !important;
     gap: 8px !important;
