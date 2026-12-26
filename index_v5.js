@@ -15220,8 +15220,10 @@ window.persistPaymentWithRpcFallback = function(inv, amount, mode, idemKey = nul
   const payAmt = Number(amount);
   const payMode = mode || inv.paymentMode || 'UPI / QR';
   if (typeof window.SupabaseDB.recordInvoicePaymentAtomic === 'function' && invId && isFinite(payAmt) && payAmt > 0) {
-    const instCount = Array.isArray(inv.paymentHistory) ? inv.paymentHistory.length : (Array.isArray(inv.details?.paymentHistory) ? inv.details.paymentHistory.length : 0);
-    const fingerprint = `${Math.round(payAmt * 100)}:${payMode}:${inv.paymentReference || ''}:inst${instCount}`;
+    const uuidKey = (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random().toString(36).slice(2, 10)}-${Math.random().toString(36).slice(2, 10)}`;
+    const fingerprint = `${Math.round(payAmt * 100)}:${payMode}:${inv.paymentReference || ''}:${uuidKey}`;
     const stableKey = (idemKey && String(idemKey).trim())
       ? String(idemKey).trim()
       : window.getOrCreatePendingPaymentKey(invId, fingerprint);
