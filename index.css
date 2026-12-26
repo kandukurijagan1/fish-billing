@@ -14575,3 +14575,44 @@ body.demo-mode-active .demo-billing-message-card {
     grid-template-columns: minmax(0, 1fr) !important;
   }
 }
+
+/* Safe-area insets, 44x44 touch targets & accessible focus states on mobile */
+@media screen and (max-width: 768px) {
+  body {
+    padding-left: env(safe-area-inset-left, 0px);
+    padding-right: env(safe-area-inset-right, 0px);
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+
+  .btn-icon,
+  .sidebar-toggle,
+  .modal-close,
+  .action-btn,
+  .icon-btn {
+    min-width: 44px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid #0284c7;
+    outline-offset: 2px;
+  }
+}
+
+/* Explicit print isolation: mobile screen styles must never alter A4 invoices */
+@media print {
+  .main-content,
+  .dashboard-wrapper,
+  .print-invoice-wrapper,
+  .tally-invoice-container {
+    overflow: visible !important;
+    max-width: none !important;
+  }
+}
