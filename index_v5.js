@@ -13486,8 +13486,37 @@ window.openInvoiceSuccessModal = function(invoiceRecord) {
     }
     custEl.textContent = label;
   }
+  const totVal = Number(invoiceRecord.total ?? invoiceRecord.grandTotal ?? invoiceRecord.details?.grandTotal ?? 0) || 0;
+  const paidVal = Number(invoiceRecord.paidAmount ?? invoiceRecord.details?.paidAmount ?? 0) || 0;
+  const balVal = Math.max(0, Number(invoiceRecord.balanceDue ?? invoiceRecord.details?.balanceDue ?? (totVal - paidVal)) || 0);
   const totEl = document.getElementById("modal-success-total");
-  if (totEl) totEl.textContent = `₹ ${formatCurrency(invoiceRecord.total || 0)}`;
+  if (totEl) totEl.textContent = `₹ ${formatCurrency(totVal)}`;
+  const paidEl = document.getElementById("modal-success-paid");
+  if (paidEl) paidEl.textContent = `₹ ${formatCurrency(paidVal)}`;
+  const balEl = document.getElementById("modal-success-balance");
+  if (balEl) {
+    balEl.textContent = `₹ ${formatCurrency(balVal)}`;
+    balEl.style.color = balVal > 0 ? "#b91c1c" : "#059669";
+  }
+  const statusEl = document.getElementById("modal-success-payment-status");
+  if (statusEl) {
+    const rawStatus = (invoiceRecord.paymentStatus || invoiceRecord.details?.paymentStatus || (balVal <= 0 ? "Paid" : (paidVal > 0 ? "Partial" : "Unpaid")));
+    statusEl.textContent = rawStatus;
+    if (/paid/i.test(rawStatus) && !/unpaid|partial/i.test(rawStatus)) {
+      statusEl.style.background = "#dcfce7"; statusEl.style.color = "#166534";
+    } else if (/partial/i.test(rawStatus)) {
+      statusEl.style.background = "#fef3c7"; statusEl.style.color = "#92400e";
+    } else {
+      statusEl.style.background = "#fee2e2"; statusEl.style.color = "#991b1b";
+    }
+  }
+  const syncEl = document.getElementById("modal-success-sync-status");
+  if (syncEl) {
+    const isOffline = (typeof navigator !== "undefined" && navigator.onLine === false) || invoiceRecord._offlinePending === true;
+    syncEl.textContent = isOffline
+      ? "Saved on this device — will sync when online"
+      : "Saved & synced to cloud";
+  }
 
   // Track Google Ads Conversion for New Invoice Creation / Purchase
   if (typeof window.trackGoogleAdsConversion === 'function') {
@@ -13505,18 +13534,10 @@ window.openInvoiceSuccessModal = function(invoiceRecord) {
   modal.style.removeProperty("display");
   modal.style.removeProperty("visibility");
 
-  // Automated auto-advance countdown to prepare next bill without manual clicks (ultra-fast 2s)
+  // Auto-advance is disabled by default so it never interrupts printing, downloading, or WhatsApp sharing.
   const autoNextNotice = document.getElementById("modal-success-auto-next");
   if (autoNextNotice) {
-    autoNextNotice.style.display = "block";
-    invoiceModalAutoRemaining = 2;
-    autoNextNotice.innerHTML = `<div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-      <span><i class="fa-solid fa-bolt text-teal"></i> Next bill starting in <strong>${invoiceModalAutoRemaining}s</strong>... (or press <strong>Enter</strong>)</span>
-      <div style="display: flex; gap: 6px;">
-        <button type="button" onclick="closeInvoiceSuccessModal(false)" style="background: #059669; color: #fff; border: none; padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 11.5px; cursor: pointer;">⚡ Next Now (Enter)</button>
-        <button type="button" onclick="cancelInvoiceAutoAdvance(event)" style="background: #fff; color: #475569; border: 1px solid #cbd5e1; padding: 4px 8px; border-radius: 6px; font-size: 11px; cursor: pointer;">Stay on Bill</button>
-      </div>
-    </div>`;
+    autoNextNotice.style.display = "none";
   }
 
   // Instant keyboard advance: pressing Enter, Space, or Escape immediately starts the next bill (0s wait)
