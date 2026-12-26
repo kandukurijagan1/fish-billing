@@ -14616,3 +14616,139 @@ body.demo-mode-active .demo-billing-message-card {
     max-width: none !important;
   }
 }
+
+/* Customer Profile Modal (#customer-details-modal) Mobile Fix (v5.5.25) */
+@media screen and (max-width: 768px) {
+  #customer-details-modal {
+    padding: 8px !important;
+  }
+
+  #customer-details-modal .modal-box {
+    width: calc(100vw - 16px) !important;
+    max-width: calc(100vw - 16px) !important;
+    max-height: calc(100dvh - 16px) !important;
+    border-radius: 12px !important;
+    padding: 0 !important;
+    margin: 0 auto !important;
+    overflow-y: auto !important;
+    overflow-x: hidden !important;
+  }
+
+  #customer-details-modal .cust-modal-header {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 12px !important;
+    padding: 14px !important;
+    position: relative !important;
+  }
+
+  #customer-details-modal .cust-modal-header > div:first-child {
+    width: 100% !important;
+    min-width: 0 !important;
+    padding-right: 40px !important;
+    box-sizing: border-box !important;
+  }
+
+  #customer-details-modal .cust-modal-avatar {
+    flex-shrink: 0 !important;
+    width: 44px !important;
+    height: 44px !important;
+    font-size: 16px !important;
+  }
+
+  #customer-details-modal .cust-modal-title {
+    font-size: 17px !important;
+    line-height: 1.25 !important;
+    word-break: break-word !important;
+  }
+
+  #customer-details-modal .cust-modal-meta-row {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    gap: 6px !important;
+    margin-top: 6px !important;
+  }
+
+  #customer-details-modal .cust-modal-header > div:last-child {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: center !important;
+    gap: 8px !important;
+    width: 100% !important;
+    flex-shrink: 1 !important;
+  }
+
+  #customer-details-modal #cust-header-due-badge {
+    width: auto !important;
+    max-width: 100% !important;
+    position: static !important;
+  }
+
+  #customer-details-modal #cust-header-due-badge > span {
+    display: inline-flex !important;
+    white-space: nowrap !important;
+    font-size: 12px !important;
+  }
+
+  /* Pin close X button cleanly to top-right corner */
+  #customer-details-modal button[title="Close Profile (Esc)"] {
+    position: absolute !important;
+    top: 10px !important;
+    right: 10px !important;
+    width: 34px !important;
+    height: 34px !important;
+    min-width: 34px !important;
+    min-height: 34px !important;
+  }
+
+  /* Responsive 2x2 KPI strip that never overflows */
+  #customer-details-modal .cust-modal-kpi-grid {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+    gap: 8px !important;
+    padding: 10px 12px !important;
+    width: 100% !important;
+    box-sizing: border-box !important;
+  }
+
+  #customer-details-modal .cust-modal-kpi-card {
+    min-width: 0 !important;
+    padding: 10px !important;
+    gap: 8px !important;
+    overflow: hidden !important;
+    box-sizing: border-box !important;
+  }
+
+  #customer-details-modal .cust-modal-kpi-icon {
+    width: 32px !important;
+    height: 32px !important;
+    font-size: 14px !important;
+    flex-shrink: 0 !important;
+  }
+
+  #customer-details-modal .cust-modal-kpi-label {
+    font-size: 10px !important;
+    line-height: 1.2 !important;
+    white-space: normal !important;
+  }
+
+  #customer-details-modal .cust-modal-kpi-val {
+    font-size: 14px !important;
+    line-height: 1.25 !important;
+    word-break: break-word !important;
+    overflow-wrap: anywhere !important;
+  }
+
+  #customer-details-modal .cust-modal-tabs-bar {
+    flex-wrap: wrap !important;
+    gap: 8px !important;
+    padding: 8px 12px !important;
+  }
+}
+
+@media screen and (max-width: 360px) {
+  #customer-details-modal .cust-modal-kpi-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+}
