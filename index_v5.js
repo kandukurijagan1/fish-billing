@@ -13508,6 +13508,27 @@ let lastSavedInvoiceRecord = null;
 let invoiceModalAutoTimer = null;
 let invoiceModalAutoRemaining = 3;
 
+window.renderRecentBillingSuggestions = function() {
+  const custBar = document.getElementById("recent-customers-bar");
+  if (custBar && Array.isArray(invoicesDb)) {
+    const seen = new Set();
+    const recentCusts = [];
+    for (let i = 0; i < invoicesDb.length && recentCusts.length < 5; i++) {
+      const inv = invoicesDb[i];
+      if (!inv || inv.is_deleted || inv.isDeleted) continue;
+      const b = inv.details?.buyer || inv.details?.consignee || {};
+      const name = String(b.name || inv.customerName || "").trim();
+      if (!name || seen.has(name.toLowerCase())) continue;
+      seen.add(name.toLowerCase());
+      recentCusts.push({ name, phone: b.phone || inv.phone || "", address: b.address || "", gstin: b.gstin || "" });
+    }
+    custBar.innerHTML = recentCusts.length
+      ? `<span style="font-size:11px;font-weight:700;color:#64748b;align-self:center;">Recent:</span>` +
+        recentCusts.map(c => `<button type="button" class="btn btn-sm" style="padding:3px 9px;font-size:11.5px;border-radius:999px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;cursor:pointer;" data-cust-name="${escapeHtml(c.name)}" data-cust-phone="${escapeHtml(c.phone)}" onclick="if(elements.billBuyerName){elements.billBuyerName.value=this.dataset.custName;elements.billBuyerName.dispatchEvent(new Event('input',{bubbles:true}));elements.billBuyerName.dispatchEvent(new Event('change',{bubbles:true}));}const ph=document.getElementById('bill-buyer-phone');if(ph&&this.dataset.custPhone)ph.value=this.dataset.custPhone;">${escapeHtml(c.name)}</button>`).join("")
+      : "";
+  }
+};
+
 window.openQuickRecordPayment = function() {
   if (typeof switchTab === "function") switchTab("history");
   setTimeout(() => {
