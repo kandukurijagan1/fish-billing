@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.65.0-wa-instant-open';
+const CACHE_NAME = 'aaryan-aqua-v5.66.0-auto-gdrive-on-save';
 
 self.addEventListener('install', event => {
   self.skipWaiting();
