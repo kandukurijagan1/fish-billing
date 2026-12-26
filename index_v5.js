@@ -960,7 +960,32 @@ window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, la
       }
       return { ok: false, permissionDenied: true, error: res && res.error };
     }
+    const _enqueueResult = (errorObj) => {
+      let enqueued = false;
+      if (window.TurboOutboxQueue && fallbackAction) {
+        const qRes = window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
+        enqueued = Boolean(qRes && qRes.ok === true);
+      }
+      if (typeof window.updateCloudSyncBadge === "function") {
+        window.updateCloudSyncBadge(enqueued ? (navigator.onLine ? "offline_queued" : "offline") : "offline");
+      }
+      return enqueued
+        ? { ok: false, status: "queued", queued: true, error: errorObj }
+        : { ok: false, status: "uncertain", uncertain: true, error: errorObj || { message: "Offline queue unavailable or browser storage full." } };
+    };
     console.warn(`[Durable Sync] Supabase ${label} save returned error; queuing for guaranteed retry:`, res && res.error);
+    return _enqueueResult(res && res.error);
+  }).catch((err) => {
+    if (window._isPermanentPermissionError(err)) {
+      if (typeof window.updateCloudSyncBadge === "function") {
+        window.updateCloudSyncBadge("permission_denied");
+      }
+      if (typeof showFloatingToast === "function") {
+        showFloatingToast(`⛔ Permission Denied saving ${label} — check your role/active status in Settings.`, "error", 5000);
+      }
+      return { ok: false, status: "failed", permissionDenied: true, error: err };
+    }
+    console.warn(`[Durable Sync] Supabase ${label} save failed; queuing for guaranteed retry:`, err);
     let enqueued = false;
     if (window.TurboOutboxQueue && fallbackAction) {
       const qRes = window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
@@ -970,26 +995,8 @@ window.persistWithOutbox = function(promise, fallbackAction, fallbackPayload, la
       window.updateCloudSyncBadge(enqueued ? (navigator.onLine ? "offline_queued" : "offline") : "offline");
     }
     return enqueued
-      ? { ok: false, status: "queued", queued: true, error: res && res.error }
-      : { ok: false, status: "uncertain", uncertain: true, error: (res && res.error) || { message: "Offline queue unavailable or browser storage full." } };
-  }).catch((err) => {
-    if (window._isPermanentPermissionError(err)) {
-      if (typeof window.updateCloudSyncBadge === "function") {
-        window.updateCloudSyncBadge("permission_denied");
-      }
-      if (typeof showFloatingToast === "function") {
-        showFloatingToast(`⛔ Permission Denied saving ${label} — check your role/active status in Settings.`, "error", 5000);
-      }
-      return { ok: false, permissionDenied: true, error: err };
-    }
-    console.warn(`[Durable Sync] Supabase ${label} save failed; queuing for guaranteed retry:`, err);
-    if (window.TurboOutboxQueue && fallbackAction) {
-      window.TurboOutboxQueue.enqueue(fallbackAction, fallbackPayload);
-    }
-    if (typeof window.updateCloudSyncBadge === "function") {
-      window.updateCloudSyncBadge(navigator.onLine ? "offline_queued" : "offline");
-    }
-    return { ok: false, queued: true, error: err };
+      ? { ok: false, status: "queued", queued: true, error: err }
+      : { ok: false, status: "uncertain", uncertain: true, error: err || { message: "Offline queue unavailable or browser storage full." } };
   });
 };
 
