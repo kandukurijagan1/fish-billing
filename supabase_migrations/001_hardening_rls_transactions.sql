@@ -244,7 +244,7 @@ end;
 $$;
 revoke all on function public._sync_sequence_high_water(text, text) from public, anon, authenticated;
 
--- 10. Defense-in-depth trigger: block direct financial column edits & non-admin soft-deletes
+-- 10. Defense-in-depth trigger: block direct financial INSERT/UPDATE & non-admin soft-deletes
 create or replace function public.enforce_invoice_write_guards()
 returns trigger
 language plpgsql
@@ -261,6 +261,13 @@ begin
     return new;
   end if;
 
+  if tg_op = 'INSERT' then
+    if not v_via_rpc then
+      raise exception 'Direct invoice inserts are blocked; use create_invoice_atomic()' using errcode = '42501';
+    end if;
+    return new;
+  end if;
+
   if old.is_deleted is distinct from new.is_deleted then
     if v_email = '' or not exists (
       select 1 from public.authorized_users au
@@ -270,15 +277,24 @@ begin
     end if;
   end if;
 
-  -- Block direct financial field tampering outside authorized atomic RPCs
+  -- Block direct tampering with ANY financial or verification field outside authorized atomic RPCs
   if not v_via_rpc then
     if (
-      old.grand_total is distinct from new.grand_total
+      old.invoice_no is distinct from new.invoice_no
+      or old.items is distinct from new.items
       or old.subtotal is distinct from new.subtotal
       or old.tax is distinct from new.tax
+      or old.cgst is distinct from new.cgst
+      or old.sgst is distinct from new.sgst
+      or old.igst is distinct from new.igst
+      or old.discount is distinct from new.discount
+      or old.round_off is distinct from new.round_off
+      or old.grand_total is distinct from new.grand_total
       or old.paid_amount is distinct from new.paid_amount
       or old.balance_due is distinct from new.balance_due
       or old.payment_status is distinct from new.payment_status
+      or old.raw_data is distinct from new.raw_data
+      or old.verification_token is distinct from new.verification_token
       or old.is_cancelled is distinct from new.is_cancelled
     ) then
       raise exception 'Direct financial modifications are blocked; use atomic RPC functions' using errcode = '42501';
@@ -292,7 +308,7 @@ $$;
 drop trigger if exists trg_invoices_soft_delete_guard on public.invoices;
 drop trigger if exists trg_invoices_write_guards on public.invoices;
 create trigger trg_invoices_write_guards
-  before update on public.invoices
+  before insert or update on public.invoices
   for each row execute function public.enforce_invoice_write_guards();
 
 -- Keep admin-only soft-delete guard on products & customers
@@ -331,7 +347,8 @@ create trigger trg_customers_soft_delete_guard
   before update on public.customers
   for each row execute function public.enforce_soft_delete_admin_only();
 
--- 11. Least-privilege RLS: admins only for SQL DELETE and soft-delete UPDATE
+-- 11. Least-privilege RLS: block direct INSERT on invoices; admins only for SQL DELETE and soft-delete UPDATE
+drop policy if exists "Authorized staff insert invoices" on public.invoices;
 drop policy if exists "Authorized staff update invoices" on public.invoices;
 drop policy if exists "Staff update active invoices no soft delete" on public.invoices;
 create policy "Staff update active invoices no soft delete"
@@ -794,6 +811,9 @@ $$;
 revoke all on function public.create_invoice_atomic(jsonb, text) from public, anon;
 grant execute on function public.create_invoice_atomic(jsonb, text) to authenticated;
 
+-- Drop legacy overloaded RPC signature so PostgREST never hits ambiguous overload resolution
+drop function if exists public.record_invoice_payment_atomic(text, numeric, text, text);
+
 -- 16. Atomic payment settlement RPC (strict idempotency + request_hash + immutable receipt)
 create or replace function public.record_invoice_payment_atomic(
   p_invoice_id text,
@@ -1022,9 +1042,21 @@ begin
 
   insert into public.financial_audit_log (actor_email, action, entity_type, entity_id, details)
   values (v_email, 'INVOICE_CANCELLED', 'invoice', p_invoice_id,
-    jsonb_build_object('invoice_no', v_inv.invoice_no, 'reason', p_reason, 'previous_grand_total', v_inv.grand_total));
+    jsonb_build_object(
+      'invoice_no', v_inv.invoice_no,
+      'reason', p_reason,
+      'previous_grand_total', v_inv.grand_total,
+      'previous_paid_amount', v_inv.paid_amount,
+      'refund_due', v_inv.paid_amount
+    ));
 
-  v_res := jsonb_build_object('ok', true, 'invoice_id', p_invoice_id, 'invoice_no', v_inv.invoice_no, 'status', 'Cancelled');
+  v_res := jsonb_build_object(
+    'ok', true,
+    'invoice_id', p_invoice_id,
+    'invoice_no', v_inv.invoice_no,
+    'status', 'Cancelled',
+    'refund_due', coalesce(v_inv.paid_amount, 0)
+  );
   update public.idempotency_keys set status = 'COMPLETED', result = v_res where key = v_idem_key;
   return v_res;
 end;
@@ -1032,7 +1064,7 @@ $$;
 revoke all on function public.cancel_invoice_atomic(text, text, text) from public, anon;
 grant execute on function public.cancel_invoice_atomic(text, text, text) to authenticated;
 
--- 18. Rollback Reference (run manually ONLY if reverting Migration 001 v3):
+-- 18. Complete Rollback Reference (run manually ONLY if reverting Migration 001 v3/v4):
 -- drop trigger if exists trg_invoices_write_guards on public.invoices;
 -- drop trigger if exists trg_products_soft_delete_guard on public.products;
 -- drop trigger if exists trg_customers_soft_delete_guard on public.customers;
@@ -1048,3 +1080,12 @@ grant execute on function public.cancel_invoice_atomic(text, text, text) to auth
 -- drop function if exists public._require_finite_numeric(numeric, text);
 -- drop index if exists public.uq_invoices_active_no;
 -- drop index if exists public.uq_invoices_verification_token;
+-- -- Restore previous staff INSERT/UPDATE/DELETE policies ONLY if rolling back to pre-hardening state:
+-- create policy "Authorized staff insert invoices" on public.invoices for insert to authenticated
+--   with check (coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false and exists (
+--     select 1 from public.authorized_users au where au.email = lower((select auth.jwt() ->> 'email')) and au.is_active = true and au.role in ('super_admin','admin','cashier','operator')
+--   ));
+-- create policy "Authorized staff update invoices" on public.invoices for update to authenticated
+--   using (coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false and exists (
+--     select 1 from public.authorized_users au where au.email = lower((select auth.jwt() ->> 'email')) and au.is_active = true and au.role in ('super_admin','admin','cashier','operator')
+--   ));
