@@ -733,6 +733,47 @@
       }
     },
 
+    async updateInvoiceAtomic(invoiceId, inv, idempotencyKey = null) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      const sb = initClient();
+      if (!sb || typeof sb.rpc !== "function" || !invoiceId || !inv) return { ok: false, rpcMissing: true };
+      const safeInv = sanitizePayload(inv);
+      const idemKey = (idempotencyKey && String(idempotencyKey).trim())
+        ? String(idempotencyKey).trim()
+        : this._makeStableIdempotencyKey(`edit:${invoiceId}`);
+      try {
+        const { data, error } = await sb.rpc("update_invoice_atomic", {
+          p_invoice_id: String(invoiceId),
+          p_invoice: safeInv,
+          p_idempotency_key: idemKey
+        });
+        if (error) {
+          if (this._isMissingRpcErr(error)) return { ok: false, rpcMissing: true, idempotencyKey: idemKey, error };
+          console.error("[Supabase] updateInvoiceAtomic error:", error);
+          return { ok: false, idempotencyKey: idemKey, error };
+        }
+        if (data && data.ok) {
+          this.broadcastMutation({
+            table: "invoices",
+            eventType: "UPSERT",
+            id: data.invoice_id || invoiceId,
+            newRow: {
+              ...this._invoiceToRow({ ...safeInv, id: data.invoice_id || invoiceId }, new Date().toISOString()),
+              grand_total: data.grand_total,
+              paid_amount: data.paid_amount,
+              balance_due: data.balance_due,
+              payment_status: data.payment_status
+            },
+            ...makeWriteMeta()
+          });
+          return { ok: true, idempotencyKey: idemKey, data };
+        }
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: { message: "Unexpected RPC response" } };
+      } catch (err) {
+        return { ok: false, uncertain: true, idempotencyKey: idemKey, error: err };
+      }
+    },
+
     async cancelInvoiceAtomic(invoiceId, reason = "", idempotencyKey = null) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
