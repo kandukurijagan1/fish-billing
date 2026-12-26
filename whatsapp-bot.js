@@ -67,7 +67,7 @@ app.use((req, res, next) => {
     res.header('Vary', 'Origin');
   }
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Companion-Token, X-Requested-With');
   res.header('Access-Control-Allow-Private-Network', 'true');
   if (req.method === 'OPTIONS') return res.sendStatus(204);
   next();
@@ -102,8 +102,13 @@ if (!fs.existsSync(dataDir)) {
   try { fs.mkdirSync(dataDir, { recursive: true }); } catch (e) {}
 }
 
-// Companion API Authentication Token (CSPRNG; fail closed on all privileged companion routes)
+// Companion API Authentication (Dual-mode: CSPRNG local token OR server-verified Supabase Auth JWT + active staff allowlist)
+const SUPABASE_AUTH_URL = String(process.env.SUPABASE_URL || 'https://ynlkftlvksptaxtpmhkg.supabase.co').replace(/\/+$/, '');
+const SUPABASE_AUTH_ANON_KEY = String(process.env.SUPABASE_ANON_KEY || 'sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A').trim();
+const COMPANION_STAFF_ROLES = new Set(['super_admin', 'admin', 'cashier', 'operator']);
+const verifiedJwtCache = new Map();
 const tokenFilePath = path.join(dataDir, '.companion_token');
+
 function loadCompanionApiToken() {
   if (process.env.COMPANION_API_TOKEN && String(process.env.COMPANION_API_TOKEN).trim().length >= 16) {
     return String(process.env.COMPANION_API_TOKEN).trim();
@@ -122,6 +127,17 @@ function loadCompanionApiToken() {
 }
 const COMPANION_API_TOKEN = loadCompanionApiToken();
 
+function safeTokenEquals(a, b) {
+  const sa = String(a || '');
+  const sb = String(b || '');
+  if (!sa || !sb || sa.length !== sb.length) return false;
+  try {
+    return crypto.timingSafeEqual(Buffer.from(sa, 'utf8'), Buffer.from(sb, 'utf8'));
+  } catch (_) {
+    return false;
+  }
+}
+
 function extractCompanionToken(req) {
   const authHeader = String(req.headers.authorization || '').trim();
   if (authHeader.toLowerCase().startsWith('bearer ')) return authHeader.slice(7).trim();
@@ -131,22 +147,88 @@ function extractCompanionToken(req) {
 }
 
 function hasValidCompanionToken(req) {
-  const supplied = extractCompanionToken(req);
-  if (!supplied || supplied.length !== COMPANION_API_TOKEN.length) return false;
+  return safeTokenEquals(extractCompanionToken(req), COMPANION_API_TOKEN);
+}
+
+function isLikelyJwt(token) {
+  const parts = String(token || '').split('.');
+  return parts.length === 3 && parts.every(p => p.length > 0 && /^[A-Za-z0-9_-]+$/.test(p));
+}
+
+async function verifySupabaseStaffJwt(jwtToken) {
+  if (!isLikelyJwt(jwtToken) || !SUPABASE_AUTH_URL || !SUPABASE_AUTH_ANON_KEY || typeof fetch !== 'function') {
+    return { valid: false };
+  }
+  const cacheKey = crypto.createHash('sha256').update(jwtToken).digest('hex');
+  const cached = verifiedJwtCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached;
+  }
   try {
-    return crypto.timingSafeEqual(Buffer.from(supplied, 'utf8'), Buffer.from(COMPANION_API_TOKEN, 'utf8'));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const userRes = await fetch(`${SUPABASE_AUTH_URL}/auth/v1/user`, {
+      headers: {
+        apikey: SUPABASE_AUTH_ANON_KEY,
+        Authorization: `Bearer ${jwtToken}`
+      },
+      signal: controller.signal
+    });
+    clearTimeout(timer);
+    if (!userRes.ok) return { valid: false };
+    const user = await userRes.json();
+    const email = String(user?.email || '').trim().toLowerCase();
+    if (!email || user?.is_anonymous === true) return { valid: false };
+
+    const authCtrl = new AbortController();
+    const authTimer = setTimeout(() => authCtrl.abort(), 5000);
+    const auRes = await fetch(
+      `${SUPABASE_AUTH_URL}/rest/v1/authorized_users?email=eq.${encodeURIComponent(email)}&select=role,is_active&limit=1`,
+      {
+        headers: {
+          apikey: SUPABASE_AUTH_ANON_KEY,
+          Authorization: `Bearer ${jwtToken}`
+        },
+        signal: authCtrl.signal
+      }
+    );
+    clearTimeout(authTimer);
+    if (!auRes.ok) return { valid: false };
+    const rows = await auRes.json();
+    const entry = Array.isArray(rows) ? rows[0] : null;
+    if (!entry || entry.is_active !== true || !COMPANION_STAFF_ROLES.has(String(entry.role || '').toLowerCase())) {
+      return { valid: false };
+    }
+    const result = { valid: true, email, role: String(entry.role).toLowerCase(), method: 'supabase_jwt', expiresAt: Date.now() + 60000 };
+    if (verifiedJwtCache.size > 200) verifiedJwtCache.clear();
+    verifiedJwtCache.set(cacheKey, result);
+    return result;
   } catch (_) {
-    return false;
+    return { valid: false };
   }
 }
 
-function requireCompanionAuth(req, res, next) {
-  if (!hasValidCompanionToken(req)) {
+async function verifyCompanionRequest(req) {
+  const supplied = extractCompanionToken(req);
+  if (!supplied) return { valid: false };
+  if (safeTokenEquals(supplied, COMPANION_API_TOKEN)) {
+    return { valid: true, method: 'companion_token', role: 'admin' };
+  }
+  if (isLikelyJwt(supplied)) {
+    return await verifySupabaseStaffJwt(supplied);
+  }
+  return { valid: false };
+}
+
+async function requireCompanionAuth(req, res, next) {
+  const auth = await verifyCompanionRequest(req);
+  if (!auth.valid) {
     return res.status(401).json({
       ok: false,
-      error: 'Unauthorized: Valid companion API token required (Authorization: Bearer <token> or X-Companion-Token).'
+      error: 'Unauthorized: Sign in as active staff (Supabase JWT) or supply a valid X-Companion-Token.'
     });
   }
+  req.companionAuth = auth;
   next();
 }
 
@@ -358,13 +440,49 @@ async function handlePairCodeRequest(rawPhone) {
   return null;
 }
 
+const PUBLIC_MQTT_HOSTS = ['broker.emqx.io', 'broker.hivemq.com', 'test.mosquitto.org'];
+function isPrivateMqttBrokerUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (!['mqtts:', 'wss:', 'mqtt:', 'ws:'].includes(parsed.protocol)) return false;
+    const host = parsed.hostname.toLowerCase();
+    return Boolean(host && !PUBLIC_MQTT_HOSTS.some(pub => host === pub || host.endsWith('.' + pub)));
+  } catch (_) {
+    return false;
+  }
+}
+
+function publishSanitizedAck(commandId, deliveryStatus) {
+  // SECURITY: Never publish customer phone numbers or raw internal errors over MQTT!
+  if (mqttBridgeClient && mqttBridgeClient.connected) {
+    try {
+      mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
+        commandId: commandId || null,
+        status: deliveryStatus,
+        timestamp: Date.now()
+      }));
+    } catch (_) {}
+  }
+}
+
 function initMqttBridge() {
-  const brokers = [
-    'mqtt://broker.emqx.io:1883',
-    'wss://broker.emqx.io:8084/mqtt',
-    'wss://broker.hivemq.com:8884/mqtt',
-    'wss://test.mosquitto.org:8081/mqtt'
-  ];
+  const privateBrokerUrl = String(process.env.MQTT_BROKER_URL || '').trim();
+  const isPrivateBroker = isPrivateMqttBrokerUrl(privateBrokerUrl);
+  const enablePublicHeartbeat = process.env.ENABLE_PUBLIC_MQTT_HEARTBEAT === 'true';
+
+  if (!isPrivateBroker && !enablePublicHeartbeat) {
+    console.log('🔒 Public MQTT bridge disabled by default (use authenticated HTTP companion API with Supabase JWT / X-Companion-Token, or configure private MQTT_BROKER_URL).');
+    return;
+  }
+
+  if (privateBrokerUrl && !isPrivateBroker) {
+    console.error('⛔ Refusing MQTT commands on public broker URL. Set a private authenticated MQTT_BROKER_URL.');
+  }
+
+  const brokers = isPrivateBroker
+    ? [privateBrokerUrl]
+    : ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
   let brokerIdx = 0;
 
   function scheduleReconnect() {
@@ -384,9 +502,9 @@ function initMqttBridge() {
       mqttBridgeClient = null;
     }
     const broker = brokers[brokerIdx];
-    console.log(`🔌 Connecting WhatsApp Bot to Cloud Mesh Broker: ${broker}...`);
+    console.log(`🔌 Connecting WhatsApp Bot MQTT (${isPrivateBroker ? 'PRIVATE BROKER' : 'HEARTBEAT-ONLY PUBLIC'})...`);
 
-    mqttBridgeClient = mqtt.connect(broker, {
+    const mqttOpts = {
       clientId: 'wa_host_daemon_' + Math.random().toString(36).substring(2, 8),
       clean: true,
       keepalive: 15,
@@ -398,20 +516,25 @@ function initMqttBridge() {
           status: 'DISCONNECTED',
           isReady: false,
           lastHeartbeat: 0,
-          timestamp: 0,
-          desc: 'Bot offline (process terminated)'
+          timestamp: 0
         }),
         qos: 1,
         retain: true
       }
-    });
+    };
+    if (isPrivateBroker && process.env.MQTT_USERNAME) mqttOpts.username = process.env.MQTT_USERNAME;
+    if (isPrivateBroker && process.env.MQTT_PASSWORD) mqttOpts.password = process.env.MQTT_PASSWORD;
+
+    mqttBridgeClient = mqtt.connect(broker, mqttOpts);
 
     mqttBridgeClient.on('connect', () => {
-      console.log(`⚡ WhatsApp Bot Cloud Mesh ACTIVE via ${broker}! Synchronizing live QR & commands to GitHub Pages / Cloud.`);
-      mqttBridgeClient.subscribe(WA_COMMANDS_TOPIC, { qos: 0 });
+      console.log(`⚡ WhatsApp Bot MQTT active (${isPrivateBroker ? 'private authenticated commands' : 'status heartbeat ONLY — commands disabled'}).`);
+      // SECURITY: NEVER subscribe to or execute privileged commands from public MQTT brokers!
+      if (isPrivateBroker) {
+        mqttBridgeClient.subscribe(WA_COMMANDS_TOPIC, { qos: 0 });
+      }
       broadcastStatus();
 
-      // Ensure periodic 8s heartbeat so web clients know the bot is genuinely alive
       if (!global.waHeartbeatInterval) {
         global.waHeartbeatInterval = setInterval(() => {
           if (mqttBridgeClient && mqttBridgeClient.connected) {
@@ -425,181 +548,118 @@ function initMqttBridge() {
     });
 
     mqttBridgeClient.on('message', async (topic, message) => {
-      if (topic === WA_COMMANDS_TOPIC) {
-        try {
-          const cmd = JSON.parse(message.toString());
-          console.log('📨 Received WhatsApp Cloud Command:', cmd.command || cmd.action);
+      // Defense-in-depth: refuse ALL command messages unless running on an explicitly configured private broker
+      if (!isPrivateBroker || topic !== WA_COMMANDS_TOPIC) return;
+      try {
+        const cmd = JSON.parse(message.toString());
+        const cmdName = String(cmd?.command || cmd?.action || '').trim();
+        const cmdId = cmd?.commandId || cmd?.timestamp || null;
 
-          if (cmd.command === 'refresh_qr' || cmd.action === 'refresh_qr') {
-            console.log('🔄 Remote refresh QR requested...');
-            initClient({ forceClean: false });
-          } else if (cmd.command === 'pair_code' || cmd.action === 'pair_code') {
-            if (cmd.phone) {
-              console.log('🔑 Remote pairing code requested for:', cmd.phone);
-              handlePairCodeRequest(cmd.phone).catch(e => console.error('handlePairCodeRequest error:', e.message));
-            }
-          } else if (cmd.command === 'get_status' || cmd.action === 'get_status') {
-            broadcastStatus();
-          } else if (cmd.command === 'disconnect' || cmd.action === 'disconnect') {
-            await handleDisconnect();
-          } else if (cmd.command === 'restart' || cmd.action === 'restart') {
-            console.log('🔄 Remote restart requested with session preserved...');
-            initClient({ forceRestart: true });
-          } else if (cmd.command === 'send_message' || cmd.action === 'send_message') {
-            if (status === 'CONNECTED' && client && cmd.phone && cmd.text) {
-              const chatId = await resolveChatId(cmd.phone);
-              if (chatId) {
-                console.log(`💬 Sending WhatsApp Message via Cloud Mesh to +${cmd.phone}...`);
-                try {
-                  await safeClientSendMessage(chatId, cmd.text);
-                  logActivity({ type: 'MESSAGE', phone: cmd.phone, status: 'SENT' });
-                  console.log(`✅ WhatsApp Message delivered to +${cmd.phone}!`);
-                  if (mqttBridgeClient && mqttBridgeClient.connected) {
-                    mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                      commandId: cmd.commandId || cmd.timestamp,
-                      phone: cmd.phone,
-                      status: 'DELIVERED',
-                      timestamp: Date.now()
-                    }));
-                  }
-                } catch (sendErr) {
-                  console.error(`❌ Send message error to +${cmd.phone}:`, sendErr.message);
-                  if (mqttBridgeClient && mqttBridgeClient.connected) {
-                    mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                      commandId: cmd.commandId || cmd.timestamp,
-                      phone: cmd.phone,
-                      status: 'FAILED',
-                      error: sendErr.message,
-                      timestamp: Date.now()
-                    }));
-                  }
-                }
-              } else {
-                if (mqttBridgeClient && mqttBridgeClient.connected) {
-                  mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                    commandId: cmd.commandId || cmd.timestamp,
-                    phone: cmd.phone,
-                    status: 'FAILED',
-                    error: 'Invalid phone number format: ' + cmd.phone,
-                    timestamp: Date.now()
-                  }));
-                }
-              }
-            } else {
-              if (mqttBridgeClient && mqttBridgeClient.connected) {
-                mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                  commandId: cmd.commandId || cmd.timestamp,
-                  phone: cmd.phone,
-                  status: 'FAILED',
-                  error: 'Bot not ready (status: ' + status + ')',
-                  timestamp: Date.now()
-                }));
-              }
-            }
-          } else if (cmd.command === 'send_invoice' || cmd.action === 'send_invoice') {
-            if (status === 'CONNECTED' && client && cmd.phone) {
-              const chatId = await resolveChatId(cmd.phone);
-              if (chatId) {
-                console.log(`📄 Sending WhatsApp Invoice & PDF via Cloud Mesh to +${cmd.phone}...`);
-                try {
-                  let mediaSent = false;
-                  let textSent = false;
-                  let lastErr = null;
-
-                  let pdfData = cmd.pdfBase64;
-                  if (!pdfData && cmd.pdfUrl && typeof cmd.pdfUrl === 'string' && cmd.pdfUrl.startsWith('http')) {
-                    try {
-                      pdfData = await fetchPdfBase64FromUrl(cmd.pdfUrl);
-                    } catch (uErr) {
-                      console.warn('PDF download from URL note:', uErr.message);
-                    }
-                  }
-
-                  if (pdfData) {
-                    try {
-                      const docCaption = sanitizeCaption(cmd.caption || `📄 ${cmd.filename || 'Tax Invoice'} - Aaryan Aqua Needs`);
-                      await safeClientSendPdf(chatId, cmd.filename || 'Invoice.pdf', pdfData, docCaption);
-                      mediaSent = true;
-                      console.log(`📄 WhatsApp Invoice (WITH PDF) delivered to +${cmd.phone}!`);
-                    } catch (mediaErr) {
-                      lastErr = mediaErr;
-                      console.warn(`⚠️ Cloud Mesh PDF media dispatch error (${mediaErr.message}), automatically ensuring text breakdown delivery...`);
-                    }
-                  }
-
-                  if (cmd.text) {
-                    try {
-                      await safeClientSendMessage(chatId, cmd.text);
-                      textSent = true;
-                      console.log(`💬 WhatsApp Invoice (GREETING & DETAILS) delivered to +${cmd.phone}!`);
-                    } catch (textErr) {
-                      lastErr = textErr;
-                      console.error(`❌ Cloud Mesh text dispatch error to +${cmd.phone}:`, textErr.message);
-                    }
-                  }
-
-                  if (mediaSent || textSent) {
-                    logActivity({ type: mediaSent ? 'INVOICE_PDF' : 'MESSAGE', phone: cmd.phone, filename: cmd.filename, status: 'SENT' });
-                    if (mqttBridgeClient && mqttBridgeClient.connected) {
-                      mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                        commandId: cmd.commandId || cmd.timestamp,
-                        phone: cmd.phone,
-                        status: 'DELIVERED',
-                        timestamp: Date.now()
-                      }));
-                    }
-                  } else {
-                    throw lastErr || new Error('Failed to dispatch message or PDF via bot');
-                  }
-                } catch (invErr) {
-                  console.error(`❌ Send invoice error to +${cmd.phone}:`, invErr.message);
-                  if (mqttBridgeClient && mqttBridgeClient.connected) {
-                    mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                      commandId: cmd.commandId || cmd.timestamp,
-                      phone: cmd.phone,
-                      status: 'FAILED',
-                      error: invErr.message,
-                      timestamp: Date.now()
-                    }));
-                  }
-                }
-              } else {
-                if (mqttBridgeClient && mqttBridgeClient.connected) {
-                  mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                    commandId: cmd.commandId || cmd.timestamp,
-                    phone: cmd.phone,
-                    status: 'FAILED',
-                    error: 'Invalid phone number format: ' + cmd.phone,
-                    timestamp: Date.now()
-                  }));
-                }
-              }
-            } else {
-              if (mqttBridgeClient && mqttBridgeClient.connected) {
-                mqttBridgeClient.publish(WA_ACK_TOPIC, JSON.stringify({
-                  commandId: cmd.commandId || cmd.timestamp,
-                  phone: cmd.phone,
-                  status: 'FAILED',
-                  error: 'Bot not ready (status: ' + status + ')',
-                  timestamp: Date.now()
-                }));
-              }
-            }
-          }
-        } catch (e) {
-          console.error('MQTT command error:', e.message);
+        // Require constant-time companion token verification on EVERY private MQTT command
+        if (!safeTokenEquals(cmd?.authToken, COMPANION_API_TOKEN)) {
+          console.warn('⛔ Rejected unauthenticated MQTT command:', cmdName || 'unknown');
+          publishSanitizedAck(cmdId, 'UNAUTHORIZED');
+          return;
         }
+
+        console.log('📨 Received authenticated private MQTT command:', cmdName);
+
+        if (cmdName === 'refresh_qr') {
+          initClient({ forceClean: false });
+          publishSanitizedAck(cmdId, 'ACCEPTED');
+        } else if (cmdName === 'pair_code') {
+          if (cmd.phone) {
+            handlePairCodeRequest(cmd.phone).catch(e => console.error('handlePairCodeRequest error:', e.message));
+            publishSanitizedAck(cmdId, 'ACCEPTED');
+          } else {
+            publishSanitizedAck(cmdId, 'FAILED');
+          }
+        } else if (cmdName === 'get_status') {
+          broadcastStatus();
+        } else if (cmdName === 'disconnect') {
+          await handleDisconnect();
+          publishSanitizedAck(cmdId, 'ACCEPTED');
+        } else if (cmdName === 'restart') {
+          initClient({ forceRestart: true });
+          publishSanitizedAck(cmdId, 'ACCEPTED');
+        } else if (cmdName === 'send_message') {
+          if (status === 'CONNECTED' && client && cmd.phone && cmd.text) {
+            const chatId = await resolveChatId(cmd.phone);
+            if (chatId) {
+              try {
+                await safeClientSendMessage(chatId, cmd.text);
+                logActivity({ type: 'MESSAGE', phone: cmd.phone, status: 'SENT' });
+                publishSanitizedAck(cmdId, 'DELIVERED');
+              } catch (sendErr) {
+                console.error('❌ Private MQTT send_message error:', sendErr.message);
+                publishSanitizedAck(cmdId, 'FAILED');
+              }
+            } else {
+              publishSanitizedAck(cmdId, 'FAILED');
+            }
+          } else {
+            publishSanitizedAck(cmdId, 'FAILED');
+          }
+        } else if (cmdName === 'send_invoice') {
+          if (status === 'CONNECTED' && client && cmd.phone) {
+            const chatId = await resolveChatId(cmd.phone);
+            if (chatId) {
+              try {
+                let mediaSent = false;
+                let textSent = false;
+                let lastErr = null;
+                let pdfData = cmd.pdfBase64;
+                if (!pdfData && cmd.pdfUrl && typeof cmd.pdfUrl === 'string' && cmd.pdfUrl.startsWith('http')) {
+                  try { pdfData = await fetchPdfBase64FromUrl(cmd.pdfUrl); } catch (_) {}
+                }
+                if (pdfData) {
+                  try {
+                    const docCaption = sanitizeCaption(cmd.caption || `📄 ${cmd.filename || 'Tax Invoice'} - Aaryan Aqua Needs`);
+                    await safeClientSendPdf(chatId, cmd.filename || 'Invoice.pdf', pdfData, docCaption);
+                    mediaSent = true;
+                  } catch (mediaErr) {
+                    lastErr = mediaErr;
+                  }
+                }
+                if (cmd.text) {
+                  try {
+                    await safeClientSendMessage(chatId, cmd.text);
+                    textSent = true;
+                  } catch (textErr) {
+                    lastErr = textErr;
+                  }
+                }
+                if (mediaSent || textSent) {
+                  logActivity({ type: mediaSent ? 'INVOICE_PDF' : 'MESSAGE', phone: cmd.phone, filename: cmd.filename, status: 'SENT' });
+                  publishSanitizedAck(cmdId, 'DELIVERED');
+                } else {
+                  throw lastErr || new Error('Failed to dispatch message or PDF');
+                }
+              } catch (invErr) {
+                console.error('❌ Private MQTT send_invoice error:', invErr.message);
+                publishSanitizedAck(cmdId, 'FAILED');
+              }
+            } else {
+              publishSanitizedAck(cmdId, 'FAILED');
+            }
+          } else {
+            publishSanitizedAck(cmdId, 'FAILED');
+          }
+        } else {
+          publishSanitizedAck(cmdId, 'FAILED');
+        }
+      } catch (e) {
+        console.error('MQTT command error:', e.message);
       }
     });
 
     mqttBridgeClient.on('error', (err) => {
-      console.warn('MQTT mesh bridge error:', err.message);
+      console.warn('MQTT bridge error:', err.message);
       if (!isShuttingDown) scheduleReconnect();
     });
 
     mqttBridgeClient.on('close', () => {
       if (isShuttingDown) return;
-      console.warn('MQTT mesh bridge closed, reconnecting to mesh...');
       scheduleReconnect();
     });
   }
@@ -1170,15 +1230,17 @@ async function initClient(options = {}) {
 }
 
 // API Routes
-app.get('/api/whatsapp/status', (req, res) => {
+app.get('/api/whatsapp/status', async (req, res) => {
   const st = getStatus();
-  if (hasValidCompanionToken(req)) {
+  const auth = await verifyCompanionRequest(req);
+  if (auth.valid) {
     return res.json(st);
   }
   // Unauthenticated callers receive minimal non-sensitive status only (no QR, pairingCode, or phone!)
   res.json({
     status: st.status,
     isReady: st.status === 'CONNECTED',
+    authRequired: true,
     timestamp: Date.now()
   });
 });
@@ -1570,6 +1632,14 @@ app.get('/companion', (req, res) => {
       <button class="btn" onclick="forceRefreshQR()"><i class="fa-solid fa-rotate"></i> Refresh QR</button>
     </div>
 
+    <div id="token-box" style="display: none; background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 12px; margin-bottom: 14px; text-align: left;">
+      <label style="font-size: 11px; color: #94a3b8; display: block; margin-bottom: 6px;">Local Companion Token (from <code>data/.companion_token</code>):</label>
+      <div style="display: flex; gap: 6px;">
+        <input id="companion-token-input" type="password" placeholder="Paste companion token" style="flex: 1; background: #1e293b; color: #f8fafc; border: 1px solid #475569; border-radius: 6px; padding: 6px 8px; font-size: 12px;">
+        <button class="btn" onclick="saveCompanionToken()" style="padding: 6px 12px; font-size: 12px;">Unlock</button>
+      </div>
+    </div>
+
     <div class="instructions">
       <strong>📲 How to Pair:</strong><br>
       1. Open <strong>WhatsApp</strong> on your phone.<br>
@@ -1580,10 +1650,26 @@ app.get('/companion', (req, res) => {
   </div>
 
   <script>
+    function getAuthHeaders(extra) {
+      const tok = sessionStorage.getItem('aaryan_companion_token') || '';
+      const hdrs = Object.assign({}, extra || {});
+      if (tok) hdrs['Authorization'] = 'Bearer ' + tok;
+      return hdrs;
+    }
+
+    function saveCompanionToken() {
+      const val = (document.getElementById('companion-token-input')?.value || '').trim();
+      if (!val) return;
+      sessionStorage.setItem('aaryan_companion_token', val);
+      checkStatus();
+    }
+
     async function checkStatus() {
       try {
-        const res = await fetch('/api/whatsapp/status');
+        const res = await fetch('/api/whatsapp/status', { headers: getAuthHeaders() });
         const data = await res.json();
+        const tokenBox = document.getElementById('token-box');
+        if (tokenBox) tokenBox.style.display = data.authRequired ? 'block' : 'none';
         const pill = document.getElementById('status-pill');
         const statusText = document.getElementById('status-text');
         const qrImg = document.getElementById('qr-image');
@@ -1610,6 +1696,11 @@ app.get('/companion', (req, res) => {
           qrImg.style.display = 'block';
           connectedBox.style.display = 'none';
           actionsBar.style.display = 'flex';
+        } else if (data.authRequired) {
+          pill.className = 'status-pill waiting';
+          statusText.textContent = 'Enter Companion Token to Manage QR';
+          qrLoading.style.display = 'block';
+          qrImg.style.display = 'none';
         } else if (data.status === 'AUTHENTICATING') {
           pill.className = 'status-pill loading';
           statusText.textContent = 'Authenticating Session...';
@@ -1626,11 +1717,15 @@ app.get('/companion', (req, res) => {
 
     async function forceRefreshQR() {
       try {
-        await fetch('/api/whatsapp/connect', {
+        const res = await fetch('/api/whatsapp/connect', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
           body: JSON.stringify({ forceClean: true })
         });
+        if (res.status === 401) {
+          const tokenBox = document.getElementById('token-box');
+          if (tokenBox) tokenBox.style.display = 'block';
+        }
         checkStatus();
       } catch (e) {}
     }
@@ -1638,7 +1733,15 @@ app.get('/companion', (req, res) => {
     async function disconnectBot() {
       if (!confirm('Are you sure you want to disconnect WhatsApp?')) return;
       try {
-        await fetch('/api/whatsapp/disconnect', { method: 'POST' });
+        const res = await fetch('/api/whatsapp/disconnect', {
+          method: 'POST',
+          headers: getAuthHeaders()
+        });
+        if (res.status === 401) {
+          const tokenBox = document.getElementById('token-box');
+          if (tokenBox) tokenBox.style.display = 'block';
+          return;
+        }
         location.reload();
       } catch (e) {}
     }

@@ -3079,7 +3079,7 @@ function initRealtimeMeshSync() {
       // Security: Do not subscribe to unauthenticated public broker retained DB topic (OWASP A01/A05)
       // realtimeMeshClient.subscribe(RETAINED_DB_TOPIC, { qos: 0 });
       realtimeMeshClient.subscribe('aaryan_aqua_gst_billing_2026/whatsapp_status', { qos: 0 });
-      realtimeMeshClient.subscribe('aaryan_aqua_gst_billing_2026/whatsapp_ack', { qos: 0 });
+      // Security: Unauthenticated public MQTT whatsapp_ack subscription removed (commands use authenticated HTTP API only).
       // Announce presence and request state from any active peer
       broadcastInterTabEvent('SYNC_REQUEST', { requesterId: MY_SYNC_CLIENT_ID });
 
@@ -3088,10 +3088,7 @@ function initRealtimeMeshSync() {
         window.publishRetainedDatabaseState();
       }
 
-      // Proactively request latest WhatsApp Bot Status from host companion
-      try {
-        realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({ command: 'get_status' }));
-      } catch (e) {}
+      // Security: Do not publish WhatsApp commands over unauthenticated public MQTT brokers.
       if (typeof window.updateRealtimePresenceHUD === 'function') window.updateRealtimePresenceHUD("live");
     });
 
@@ -3225,31 +3222,15 @@ function isLocalCompanionAvailable() {
   return isLocalHost || isElectron;
 }
 
-// 3. Local Node.js Companion SSE Sync Stream (< 2ms local network)
+// 3. Local Node.js Companion Sync (requires Authorization header; native EventSource cannot send headers)
 let localCompanionSource = null;
 function initLocalCompanionSync() {
-  if (!isLocalCompanionAvailable()) return;
-  try {
-    const endpoint = typeof getWhatsAppApiEndpoint === 'function'
-      ? getWhatsAppApiEndpoint('/api/sync/events')
-      : 'http://localhost:3001/api/sync/events';
-    if (localCompanionSource) {
-      try { localCompanionSource.close(); } catch (e) {}
-    }
-    localCompanionSource = new EventSource(endpoint);
-    localCompanionSource.onmessage = (event) => {
-      try {
-        const data = JSON.parse(event.data);
-        if (!data || data.senderId === MY_SYNC_CLIENT_ID) return;
-        if (data.payload) {
-          processRealtimeSyncMessage({ type: data.action || data.type, ...data.payload }, 'local_companion');
-        }
-      } catch (e) {}
-    };
-    localCompanionSource.onerror = () => {
-      // Reconnects automatically
-    };
-  } catch (e) {}
+  // Security: Disabled unauthenticated EventSource to /api/sync/events (companion API requires Supabase JWT or X-Companion-Token).
+  // Realtime cross-device sync is handled via authenticated Supabase Realtime private Broadcast + Postgres WAL.
+  if (localCompanionSource) {
+    try { localCompanionSource.close(); } catch (e) {}
+    localCompanionSource = null;
+  }
 }
 
 try {
@@ -3296,16 +3277,19 @@ function broadcastInterTabEvent(type, payload = {}) {
     }
   }
 
-  // 3. Local Node.js Companion (< 2ms LAN push)
-  if (isLocalCompanionAvailable()) {
+  // 3. Local Node.js Companion (< 2ms LAN push, authenticated with Supabase JWT or session token)
+  if (isLocalCompanionAvailable() && typeof window.getCompanionAuthHeaders === 'function') {
     try {
       const endpoint = typeof getWhatsAppApiEndpoint === 'function'
         ? getWhatsAppApiEndpoint('/api/sync/push')
         : 'http://localhost:3001/api/sync/push';
-      fetch(endpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action: type, type, payload: fullMsg, senderId: MY_SYNC_CLIENT_ID })
+      window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' }).then(hdrs => {
+        if (!hdrs.Authorization && !hdrs['X-Companion-Token']) return;
+        fetch(endpoint, {
+          method: 'POST',
+          headers: hdrs,
+          body: JSON.stringify({ action: type, type, payload: fullMsg, senderId: MY_SYNC_CLIENT_ID })
+        }).catch(() => {});
       }).catch(() => {});
     } catch (e) {}
   }
@@ -3608,7 +3592,11 @@ function syncDatabaseToServer(type, data) {
     if (typeof window.publishRetainedDatabaseState === 'function') window.publishRetainedDatabaseState();
     // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms) with guaranteed outbox fallback
     if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(data), "save_invoice", { invoice: data }, "invoice");
+      if (typeof window.persistInvoiceAtomicOrUpsert === 'function') {
+        window.persistInvoiceAtomicOrUpsert(data);
+      } else {
+        window.persistWithOutbox(window.SupabaseDB.upsertInvoice(data), "save_invoice", { invoice: data }, "invoice");
+      }
     } else {
       pushDirectToGoogleDatabase(action, payload);
     }
@@ -14705,42 +14693,98 @@ let whatsappEventSource = null;
 let whatsappAdaptiveTimer = null;
 
 function initWhatsAppEventSource() {
-  if (typeof EventSource === "undefined" || !isLocalCompanionAvailable()) {
-    setupAdaptiveWhatsAppPolling();
+  // Security: Companion API requires Authorization header (Supabase JWT or session X-Companion-Token),
+  // which native EventSource cannot send. Use authenticated adaptive polling instead.
+  if (whatsappEventSource) {
+    try { whatsappEventSource.close(); } catch (e) {}
+    whatsappEventSource = null;
+  }
+  setupAdaptiveWhatsAppPolling();
+}
+
+window.getCompanionAuthHeaders = async function(extra = {}) {
+  const headers = Object.assign({}, extra || {});
+  try {
+    if (window.SupabaseDB && typeof window.SupabaseDB.getSession === 'function') {
+      const res = await window.SupabaseDB.getSession();
+      const accessToken = res?.session?.access_token;
+      if (accessToken) {
+        headers['Authorization'] = 'Bearer ' + accessToken;
+        return headers;
+      }
+    }
+  } catch (_) {}
+  try {
+    const manualToken = (typeof sessionStorage !== 'undefined' && sessionStorage.getItem('aaryan_companion_token')) || '';
+    if (manualToken.trim()) {
+      headers['X-Companion-Token'] = manualToken.trim();
+    }
+  } catch (_) {}
+  return headers;
+};
+
+window.persistInvoiceAtomicOrUpsert = function(inv) {
+  if (!window.SupabaseDB || !window.SupabaseDB.isConfigured() || !inv) return;
+  const isNewAtomic = !inv._isEdit && typeof window.SupabaseDB.createInvoiceAtomic === 'function' && Array.isArray(inv.items) && inv.items.length > 0 && inv._useAtomicCreate === true;
+  if (!isNewAtomic) {
+    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
     return;
   }
-
-  try {
-    if (whatsappEventSource) {
-      try { whatsappEventSource.close(); } catch (e) {}
-      whatsappEventSource = null;
-    }
-
-    whatsappEventSource = new EventSource(getWhatsAppApiEndpoint('/api/whatsapp/events'));
-
-    whatsappEventSource.onmessage = function(event) {
-      if (!event.data) return;
-      try {
-        const data = JSON.parse(event.data);
-        if (data && data.status) {
-          whatsappBotStatus = data;
-          updateWhatsAppBotPillUI(whatsappBotStatus);
-          updateWhatsAppBotModalUI(whatsappBotStatus);
+  const idemKey = inv.idempotencyKey || `create:${inv.id}`;
+  Promise.resolve(window.SupabaseDB.createInvoiceAtomic(inv, idemKey)).then(res => {
+    if (res && res.ok) {
+      if (res.data?.verification_token) {
+        inv.verificationToken = res.data.verification_token;
+        inv.qrToken = res.data.verification_token;
+        if (inv.details) {
+          inv.details.verificationToken = res.data.verification_token;
+          inv.details.qrToken = res.data.verification_token;
         }
-      } catch (e) {}
-    };
-
-    whatsappEventSource.onerror = function() {
-      if (whatsappEventSource) {
-        try { whatsappEventSource.close(); } catch (e) {}
-        whatsappEventSource = null;
       }
-      setupAdaptiveWhatsAppPolling();
-    };
-  } catch (e) {
-    setupAdaptiveWhatsAppPolling();
+      if (res.data?.invoice_no && !inv.invoiceNo) {
+        inv.invoiceNo = res.data.invoice_no;
+        if (inv.details) inv.details.invoiceNo = res.data.invoice_no;
+      }
+      return;
+    }
+    if (res && res.rpcMissing) {
+      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
+      return;
+    }
+    const errMsg = res?.error?.message || "Database rejected invoice";
+    if (typeof showFloatingToast === 'function') showFloatingToast(`⛔ Invoice rejected: ${errMsg}`, "error", 5000);
+  }).catch(() => {
+    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice");
+  });
+};
+
+window.persistPaymentWithRpcFallback = function(inv, amount, mode, idemKey = null) {
+  if (!window.SupabaseDB || !window.SupabaseDB.isConfigured() || !inv) return;
+  const invId = inv.id || inv.invoiceNo;
+  const payAmt = Number(amount);
+  if (typeof window.SupabaseDB.recordInvoicePaymentAtomic === 'function' && invId && isFinite(payAmt) && payAmt > 0) {
+    Promise.resolve(window.SupabaseDB.recordInvoicePaymentAtomic(invId, payAmt, mode || inv.paymentMode || 'UPI / QR', idemKey)).then(res => {
+      if (res && res.ok) return;
+      if (res && res.rpcMissing) {
+        window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+        return;
+      }
+      const errMsg = res?.error?.message || "Payment rejected by database";
+      if (typeof showFloatingToast === 'function') showFloatingToast(`⛔ Payment rejected: ${errMsg}`, "error", 5000);
+    }).catch(() => {
+      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+    });
+    return;
   }
-}
+  window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+};
+
+window.verifyInvoiceTokenSecure = async function(token) {
+  if (!window.SupabaseDB || typeof window.SupabaseDB.verifyInvoiceToken !== 'function') {
+    return { ok: false, verified: false };
+  }
+  return await window.SupabaseDB.verifyInvoiceToken(token);
+};
 
 function getWhatsAppApiEndpoint(path) {
   if (window.globalSettings && window.globalSettings.whatsappBotUrl && String(window.globalSettings.whatsappBotUrl).startsWith('http')) {
@@ -14773,13 +14817,7 @@ function setupAdaptiveWhatsAppPolling() {
 
 async function fetchWhatsAppBotStatus() {
   if (!isLocalCompanionAvailable()) {
-    // When on public web (GitHub Pages, Netlify), query bot status via MQTT mesh
-    if (realtimeMeshClient && realtimeMeshClient.connected) {
-      try {
-        realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({ command: 'get_status' }));
-      } catch (me) {}
-    }
-    // Prevent getting stuck in INITIALIZING if no response for 10s
+    // Prevent getting stuck in INITIALIZING if no local companion is configured
     if (whatsappBotStatus && whatsappBotStatus.status === 'INITIALIZING' && (Date.now() - (whatsappBotStatus.timestamp || 0) > 10000)) {
       whatsappBotStatus = { status: 'DISCONNECTED', isReady: false, webDirect: true };
       updateWhatsAppBotPillUI(whatsappBotStatus);
@@ -14791,7 +14829,8 @@ async function fetchWhatsAppBotStatus() {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 2500);
-    const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/status'), { signal: controller.signal });
+    const hdrs = await window.getCompanionAuthHeaders();
+    const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/status'), { headers: hdrs, signal: controller.signal });
     clearTimeout(timeoutId);
     if (!res.ok) throw new Error('Status not ok');
     const data = await res.json();
@@ -14807,13 +14846,7 @@ async function fetchWhatsAppBotStatus() {
       try { fetch('/api/ensure-whatsapp-bot').catch(() => {}); } catch (e) {}
     }
 
-    // Only request status via MQTT if not already connected (reduces MQTT spam when on Netlify)
-    if (realtimeMeshClient && realtimeMeshClient.connected && (!whatsappBotStatus || whatsappBotStatus.status !== 'CONNECTED')) {
-      try {
-        realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({ command: 'get_status' }));
-      } catch (me) {}
-    }
-    // Only set default if no live status received via MQTT
+    // Only set default if no live status received
     if (!whatsappBotStatus || !whatsappBotStatus.status || whatsappBotStatus.status === 'DISCONNECTED') {
       whatsappBotStatus = whatsappBotStatus || { status: 'DISCONNECTED', isReady: false, webDirect: true };
       updateWhatsAppBotPillUI(whatsappBotStatus);
@@ -15216,7 +15249,8 @@ window.loadWhatsAppActivityLogs = async function() {
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 3000);
-    const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/activity'), { signal: controller.signal });
+    const hdrs = await window.getCompanionAuthHeaders();
+    const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/activity'), { headers: hdrs, signal: controller.signal });
     clearTimeout(timeoutId);
     if (!res.ok) throw new Error('Bot offline');
     const text = await res.text();
@@ -15304,16 +15338,7 @@ window.requestWhatsAppPairCode = async function() {
   if (codeBox) codeBox.style.display = "block";
   if (codeText) codeText.innerHTML = '<i class="fa-solid fa-spinner fa-spin" style="font-size: 18px;"></i> Requesting 8-digit code...';
 
-  // Publish pairing request over EMQX Cloud Mesh
-  if (realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({
-        command: 'pair_code',
-        phone,
-        timestamp: Date.now()
-      }));
-    } catch (me) {}
-  }
+  // Security: Privileged pairing requests require authenticated companion HTTP API (no unauthenticated public MQTT publish).
 
   let codeFound = false;
   let attempts = 0;
@@ -15338,9 +15363,10 @@ window.requestWhatsAppPairCode = async function() {
   }, 1000);
 
   try {
+    const hdrs = await window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' });
     const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/pair-code'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hdrs,
       body: JSON.stringify({ phone })
     });
     const data = await res.json();
@@ -15644,24 +15670,16 @@ window.initiateWhatsAppConnect = async function(forceClean = false) {
   }
   if (timerLabel) timerLabel.textContent = "🔄 Refreshing WhatsApp Web QR...";
 
-  // Publish refresh command to Cloud Mesh MQTT
-  if (realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({
-        command: 'refresh_qr',
-        forceClean,
-        timestamp: Date.now()
-      }));
-    } catch (me) {}
-  }
+  // Security: Refresh QR strictly via authenticated companion HTTP API (no unauthenticated public MQTT publish).
 
   try {
     const endpoint = forceClean ? '/api/whatsapp/refresh-qr' : '/api/whatsapp/connect';
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 4000);
+    const hdrs = await window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' });
     const res = await fetch(getWhatsAppApiEndpoint(endpoint), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hdrs,
       body: JSON.stringify({ forceClean }),
       signal: controller.signal
     });
@@ -15699,19 +15717,10 @@ window.disconnectWhatsAppBot = async function() {
   updateWhatsAppBotPillUI(whatsappBotStatus);
   updateWhatsAppBotModalUI(whatsappBotStatus);
 
-  // Broadcast disconnect command over EMQX Cloud Mesh (works from Netlify / cloud)
-  if (realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({
-        command: 'disconnect',
-        timestamp: Date.now()
-      }));
-    } catch (e) {}
-  }
-
-  // Also send via local HTTP if reachable
+  // Send disconnect strictly via authenticated companion HTTP API (no unauthenticated public MQTT publish).
   try {
-    await fetch(getWhatsAppApiEndpoint('/api/whatsapp/disconnect'), { method: 'POST' });
+    const hdrs = await window.getCompanionAuthHeaders();
+    await fetch(getWhatsAppApiEndpoint('/api/whatsapp/disconnect'), { method: 'POST', headers: hdrs });
   } catch (e) {}
 
   if (typeof showFloatingToast === 'function') {
@@ -15738,26 +15747,12 @@ window.sendWhatsAppTestMessage = async function() {
 
   const testMsg = `🔔 *WhatsApp Bot Test Message*\n🏛️ *${globalSettings.company?.name || 'AARYAN AQUA NEEDS'}*\n\n✅ Automation bridge is working properly! Invoices and reports will be delivered automatically.`;
 
-  // Send via Cloud Mesh MQTT (works from Netlify)
-  if (realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({
-        command: 'send_message',
-        phone,
-        text: testMsg,
-        timestamp: Date.now()
-      }));
-      if (statusEl) {
-        statusEl.style.color = "#10b981";
-        statusEl.textContent = `✅ Test message dispatched via Cloud Mesh to +91${phone}!`;
-      }
-    } catch (me) {}
-  }
-
+  // Send test message strictly via authenticated companion HTTP API (no unauthenticated public MQTT publish).
   try {
+    const hdrs = await window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' });
     const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/send-message'), {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: hdrs,
       body: JSON.stringify({ phone, text: testMsg })
     });
     const result = await res.json();
@@ -15927,9 +15922,10 @@ async function dispatchWhatsAppBotInvoice({ phone, text, filename, pdfBase64, pd
     try {
       const controller = new AbortController();
       const tId = setTimeout(() => controller.abort(), 45000); // 45 seconds for full PDF generation + WhatsApp Web upload
+      const hdrs = await window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/send-invoice'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: hdrs,
         body: JSON.stringify({ phone: cleanPhone, text: cleanCaption, filename, pdfBase64, pdfUrl }),
         signal: controller.signal
       });
@@ -15946,43 +15942,7 @@ async function dispatchWhatsAppBotInvoice({ phone, text, filename, pdfBase64, pd
     }
   }
 
-  // 2. Only attempt MQTT relay if bot is confirmed genuinely live (<60s heartbeat)
-  if (typeof window.isLiveBotConnected === 'function' && !window.isLiveBotConnected()) {
-    console.log("ℹ️ WhatsApp Bot is not live (no recent heartbeat). Skipping MQTT bot dispatch.");
-    return false;
-  }
-
-  // 3. Relay via EMQX MQTT Cloud Mesh with Delivery Confirmation (ACK)
-  if (realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      const cmdId = 'inv_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-      // MQTT packet size safety: send base64 over broker up to 5MB (handles all full A4 invoice PDFs)
-      const safePdfBase64 = (pdfBase64 && pdfBase64.length < 5000000) ? pdfBase64 : null;
-      
-      const ackPromise = waitForMqttBotAck(cmdId, 30000);
-
-      realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({
-        commandId: cmdId,
-        command: 'send_invoice',
-        phone: cleanPhone,
-        text: cleanCaption,
-        filename,
-        pdfBase64: safePdfBase64,
-        pdfUrl: pdfUrl || null,
-        timestamp: Date.now()
-      }));
-
-      console.log(`⚡ WhatsApp Invoice command ${cmdId} dispatched via MQTT Mesh, waiting for ACK...`);
-      const delivered = await ackPromise;
-      if (delivered) {
-        console.log(`✅ WhatsApp Invoice confirmed delivered by Bot to +${cleanPhone}!`);
-        return true;
-      }
-    } catch (mqttErr) {
-      console.warn("MQTT Mesh publish error:", mqttErr);
-    }
-  }
-
+  // Security: Public MQTT invoice relay disabled; companion dispatch requires authenticated HTTP API.
   return false;
 }
 
@@ -15997,9 +15957,10 @@ async function dispatchWhatsAppBotMessage({ phone, text }) {
     try {
       const controller = new AbortController();
       const tId = setTimeout(() => controller.abort(), 15000); // 15 seconds
+      const hdrs = await window.getCompanionAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/send-message'), {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: hdrs,
         body: JSON.stringify({ phone: cleanPhone, text }),
         signal: controller.signal
       });
@@ -16016,37 +15977,7 @@ async function dispatchWhatsAppBotMessage({ phone, text }) {
     }
   }
 
-  // 2. Only attempt MQTT relay if bot is confirmed genuinely live (<60s heartbeat)
-  if (typeof window.isLiveBotConnected === 'function' && !window.isLiveBotConnected()) {
-    console.log("ℹ️ WhatsApp Bot is not live (no recent heartbeat). Skipping MQTT bot dispatch.");
-    return false;
-  }
-
-  // 3. Relay via EMQX MQTT Cloud Mesh with Delivery Confirmation (ACK)
-  if (realtimeMeshClient && realtimeMeshClient.connected) {
-    try {
-      const cmdId = 'msg_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-      const ackPromise = waitForMqttBotAck(cmdId, 8000);
-
-      realtimeMeshClient.publish('aaryan_aqua_gst_billing_2026/whatsapp_commands', JSON.stringify({
-        commandId: cmdId,
-        command: 'send_message',
-        phone: cleanPhone,
-        text,
-        timestamp: Date.now()
-      }));
-
-      console.log(`⚡ WhatsApp Message command ${cmdId} dispatched via MQTT Mesh, waiting for ACK...`);
-      const delivered = await ackPromise;
-      if (delivered) {
-        console.log(`✅ WhatsApp Message confirmed delivered by Bot to +${cleanPhone}!`);
-        return true;
-      }
-    } catch (mqttErr) {
-      console.warn("MQTT Mesh publish error:", mqttErr);
-    }
-  }
-
+  // Security: Public MQTT message relay disabled; companion dispatch requires authenticated HTTP API.
   return false;
 }
 
@@ -16486,7 +16417,11 @@ window.submitCustomPartialPayment = function() {
     try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+    if (typeof window.persistPaymentWithRpcFallback === 'function') {
+      window.persistPaymentWithRpcFallback(inv, settledAmt, mode);
+    } else {
+      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+    }
   } else if (typeof syncDatabaseToServer === 'function') {
     try { syncDatabaseToServer("invoices", inv); } catch (e) {}
   }
@@ -16640,7 +16575,11 @@ window.markBalanceQrPaidAndSendWhatsApp = function() {
     try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+    if (typeof window.persistPaymentWithRpcFallback === 'function') {
+      window.persistPaymentWithRpcFallback(inv, settledAmount, inv.paymentMode || 'UPI / QR');
+    } else {
+      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+    }
   } else if (typeof syncDatabaseToServer === 'function') {
     try { syncDatabaseToServer("invoices", inv); } catch (e) {}
   }
@@ -16764,7 +16703,8 @@ window.sendWhatsAppPaymentReminder = async function(id, btnEl = null) {
     try {
       const controller = new AbortController();
       const tId = setTimeout(() => controller.abort(), 2000);
-      const liveRes = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/status'), { signal: controller.signal })
+      const hdrs = await window.getCompanionAuthHeaders();
+      const liveRes = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/status'), { headers: hdrs, signal: controller.signal })
         .then(r => r.json()).catch(() => null);
       clearTimeout(tId);
       if (liveRes && (liveRes.isReady || liveRes.status === 'CONNECTED')) {
@@ -19816,7 +19756,8 @@ window.sendPartyPaymentReminderWhatsApp = async function(partyName, phone) {
     try {
       const controller = new AbortController();
       const tId = setTimeout(() => controller.abort(), 2000);
-      const liveRes = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/status'), { signal: controller.signal })
+      const hdrs = await window.getCompanionAuthHeaders();
+      const liveRes = await fetch(getWhatsAppApiEndpoint('/api/whatsapp/status'), { headers: hdrs, signal: controller.signal })
         .then(r => r.json()).catch(() => null);
       clearTimeout(tId);
       if (liveRes && (liveRes.isReady || liveRes.status === 'CONNECTED')) {
@@ -30314,7 +30255,11 @@ window.submitInvoicePaymentSettlement = function() {
     try { window.AaryanDB.saveInvoice(inv); } catch (e) {}
   }
   if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
-    window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+    if (typeof window.persistPaymentWithRpcFallback === 'function') {
+      window.persistPaymentWithRpcFallback(inv, settledAmount, payMode);
+    } else {
+      window.persistWithOutbox(window.SupabaseDB.upsertInvoice(inv), "save_invoice", { invoice: inv }, "invoice payment");
+    }
   } else if (typeof syncDatabaseToServer === 'function') {
     try { syncDatabaseToServer("invoices", inv); } catch (e) {}
   }

@@ -7,19 +7,7 @@
  * 4. Verifying customer 360 profile aggregation
  */
 
-const { createClient } = require('@supabase/supabase-js');
-
-const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ynlkftlvksptaxtpmhkg.supabase.co';
-const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_ANON_KEY || 'sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A';
-const sb = createClient(SUPABASE_URL, SUPABASE_KEY, {
-  global: {
-    headers: {
-      'x-application-name': 'aaryan-aqua-billing',
-      'x-client-speed': 'turbo-v5',
-      'x-app-signature': 'aaryan_vault_sig_9f8e7d6c5b4a3210'
-    }
-  }
-});
+const runLiveSupabase = process.env.RUN_LIVE_SUPABASE_TESTS === 'true';
 
 async function runAllTests() {
   console.log('====================================================');
@@ -39,7 +27,21 @@ async function runAllTests() {
     }
   }
 
-  // --- TEST CASE 1: Create Invoice with Partial Payment ---
+  if (runLiveSupabase) {
+    const { createClient } = require('@supabase/supabase-js');
+    const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ynlkftlvksptaxtpmhkg.supabase.co';
+    const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_ANON_KEY || 'sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A';
+    const sb = createClient(SUPABASE_URL, SUPABASE_KEY, {
+      global: {
+        headers: {
+          'x-application-name': 'aaryan-aqua-billing',
+          'x-client-speed': 'turbo-v5',
+          'x-app-signature': 'aaryan_vault_sig_9f8e7d6c5b4a3210'
+        }
+      }
+    });
+
+    // --- TEST CASE 1: Create Invoice with Partial Payment ---
   console.log('👉 TEST CASE 1: Creating an invoice with partial payment...');
   const testInvId = 'test_inv_' + Date.now();
   const testCustomer = 'Test Farmer Murthy';
@@ -302,9 +304,13 @@ async function runAllTests() {
   const futureIso = new Date(Date.now() + 86400000).toISOString();
   const deltaRes = await SupabaseDB.fetchInvoices({ since: futureIso });
   assert(deltaRes.ok === true && Array.isArray(deltaRes.invoices) && deltaRes.invoices.length === 0, 'Incremental delta sync returns 0 rows for future timestamp in <30ms');
+  } else {
+    console.log('ℹ️ Skipping live Supabase insert/delete tests (set RUN_LIVE_SUPABASE_TESTS=true against staging only).');
+  }
 
   // --- TEST CASE 6: Realtime Row Transformers & Data Integrity ---
   console.log('\n👉 TEST CASE 6: Testing Realtime Row Transformers & Schema Sanitization...');
+  const SupabaseDB = require('./supabase-adapter.js');
   const sampleDbRow = {
     id: 'inv_rt_test',
     invoice_no: '0005',
@@ -405,19 +411,19 @@ async function runAllTests() {
   // --- TEST CASE 9: Multi-Method Authentication, PIN Verification & Session Auto-Lock ---
   console.log('\n👉 TEST CASE 9: Verifying Proper Multi-Method Authentication & Locking System...');
   
-  // 1. PIN Authentication: Defaults and Custom Settings
-  assert(InvoiceUtils.validatePin('1234', {}) === true, 'Default cashier PIN 1234 unlocks system');
-  assert(InvoiceUtils.validatePin('2026', {}) === true, 'Default backup master PIN 2026 unlocks system');
+  // 1. PIN Authentication: Hardcoded universal fallbacks MUST be rejected (SEC-02)
+  assert(InvoiceUtils.validatePin('1234', {}) === false, 'Hardcoded default PIN 1234 is rejected (SEC-02)');
+  assert(InvoiceUtils.validatePin('2026', {}) === false, 'Hardcoded backup PIN 2026 is rejected (SEC-02)');
   assert(InvoiceUtils.validatePin('9999', {}) === false, 'Incorrect PIN 9999 is strictly rejected');
-  assert(InvoiceUtils.validatePin('5566', { securityPin: '5566' }) === true, 'Custom cashier PIN 5566 unlocks system');
-  assert(InvoiceUtils.validatePin('1234', { securityPin: '5566' }) === true, 'Default PIN fallback preserves unlock capability');
+  assert(InvoiceUtils.validatePin('5566', { securityPin: '5566' }) === true, 'Explicitly configured custom PIN 5566 unlocks system');
+  assert(InvoiceUtils.validatePin('1234', { securityPin: '5566' }) === false, 'Hardcoded PIN 1234 cannot bypass custom PIN 5566 (SEC-02)');
 
-  // 2. Master Password Authentication
+  // 2. Master Password Authentication: Universal fallback passwords MUST be rejected (SEC-02)
   const defaultPassResult = InvoiceUtils.validatePassword('admin', 'admin123', {});
-  assert(defaultPassResult.valid === true && defaultPassResult.role === 'admin', 'Default admin / admin123 credentials authenticate successfully');
+  assert(defaultPassResult.valid === false, 'Hardcoded default admin / admin123 password is rejected (SEC-02)');
   
   const customPassResult = InvoiceUtils.validatePassword('admin', 'MySecret@2026', { password: 'MySecret@2026' });
-  assert(customPassResult.valid === true && customPassResult.role === 'admin', 'Custom configured master password authenticates successfully');
+  assert(customPassResult.valid === true && customPassResult.role === 'admin', 'Explicitly configured master password authenticates successfully');
   
   const wrongPassResult = InvoiceUtils.validatePassword('admin', 'wrongpassword', {});
   assert(wrongPassResult.valid === false, 'Incorrect password correctly rejected');
@@ -500,7 +506,11 @@ async function runAllTests() {
   console.log('\n====================================================');
   console.log(`🏁 TEST RESULTS: ${passed} PASSED, ${failed} FAILED`);
   console.log('====================================================\n');
+  if (failed > 0) process.exit(1);
 }
 
-runAllTests().catch(err => console.error('Test suite encountered an error:', err));
+runAllTests().catch(err => {
+  console.error('Test suite encountered an error:', err);
+  process.exit(1);
+});
 
