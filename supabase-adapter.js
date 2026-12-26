@@ -739,27 +739,39 @@
       const id = String(invoiceId || "").trim();
       if (!sb || !id) return { ok: false, receipts: [] };
       try {
-        const { data, error } = await sb
-          .from("payment_receipts")
-          .select("id, idempotency_key, invoice_id, amount, mode, reference, note, balance_after, status, recorded_by, created_at")
-          .eq("invoice_id", id)
-          .order("created_at", { ascending: true });
-        if (error) return { ok: false, receipts: [], error };
-        const receipts = (data || []).map(r => ({
-          id: r.id,
-          idempotencyKey: r.idempotency_key,
-          invoiceId: r.invoice_id,
-          amount: Number(r.amount || 0),
-          mode: r.mode || "UPI / QR",
-          reference: r.reference || "",
-          note: r.note || "",
-          balanceAfter: Number(r.balance_after || 0),
-          status: r.status || "",
-          recordedBy: r.recorded_by || "",
-          date: r.created_at,
-          timestamp: r.created_at
-        }));
-        return { ok: true, receipts };
+        const pageSize = 1000;
+        let offset = 0;
+        const byId = new Map();
+        while (true) {
+          const { data, error } = await sb
+            .from("payment_receipts")
+            .select("id, idempotency_key, invoice_id, amount, mode, reference, note, balance_after, status, recorded_by, created_at")
+            .eq("invoice_id", id)
+            .order("created_at", { ascending: true })
+            .range(offset, offset + pageSize - 1);
+          if (error) return { ok: false, receipts: [], error };
+          const rows = data || [];
+          rows.forEach(r => {
+            if (!r || !r.id || byId.has(r.id)) return;
+            byId.set(r.id, {
+              id: r.id,
+              idempotencyKey: r.idempotency_key,
+              invoiceId: r.invoice_id,
+              amount: Number(r.amount || 0),
+              mode: r.mode || "UPI / QR",
+              reference: r.reference || "",
+              note: r.note || "",
+              balanceAfter: Number(r.balance_after || 0),
+              status: r.status || "",
+              recordedBy: r.recorded_by || "",
+              date: r.created_at,
+              timestamp: r.created_at
+            });
+          });
+          if (rows.length < pageSize) break;
+          offset += pageSize;
+        }
+        return { ok: true, receipts: Array.from(byId.values()) };
       } catch (err) {
         return { ok: false, receipts: [], error: err };
       }
@@ -771,31 +783,42 @@
       const ids = Array.isArray(invoiceIds) ? Array.from(new Set(invoiceIds.map(x => String(x || "").trim()).filter(Boolean))) : [];
       if (!sb || ids.length === 0) return { ok: true, receiptsByInvoice: {} };
       try {
-        const { data, error } = await sb
-          .from("payment_receipts")
-          .select("id, idempotency_key, invoice_id, amount, mode, reference, note, balance_after, status, recorded_by, created_at")
-          .in("invoice_id", ids)
-          .order("created_at", { ascending: true });
-        if (error) return { ok: false, receiptsByInvoice: {}, error };
+        const pageSize = 1000;
+        let offset = 0;
+        const seen = new Set();
         const receiptsByInvoice = {};
-        (data || []).forEach(r => {
-          const invId = String(r.invoice_id || "");
-          if (!receiptsByInvoice[invId]) receiptsByInvoice[invId] = [];
-          receiptsByInvoice[invId].push({
-            id: r.id,
-            idempotencyKey: r.idempotency_key,
-            invoiceId: r.invoice_id,
-            amount: Number(r.amount || 0),
-            mode: r.mode || "UPI / QR",
-            reference: r.reference || "",
-            note: r.note || "",
-            balanceAfter: Number(r.balance_after || 0),
-            status: r.status || "",
-            recordedBy: r.recorded_by || "",
-            date: r.created_at,
-            timestamp: r.created_at
+        while (true) {
+          const { data, error } = await sb
+            .from("payment_receipts")
+            .select("id, idempotency_key, invoice_id, amount, mode, reference, note, balance_after, status, recorded_by, created_at")
+            .in("invoice_id", ids)
+            .order("created_at", { ascending: true })
+            .range(offset, offset + pageSize - 1);
+          if (error) return { ok: false, receiptsByInvoice: {}, error };
+          const rows = data || [];
+          rows.forEach(r => {
+            if (!r || !r.id || seen.has(r.id)) return;
+            seen.add(r.id);
+            const invId = String(r.invoice_id || "");
+            if (!receiptsByInvoice[invId]) receiptsByInvoice[invId] = [];
+            receiptsByInvoice[invId].push({
+              id: r.id,
+              idempotencyKey: r.idempotency_key,
+              invoiceId: r.invoice_id,
+              amount: Number(r.amount || 0),
+              mode: r.mode || "UPI / QR",
+              reference: r.reference || "",
+              note: r.note || "",
+              balanceAfter: Number(r.balance_after || 0),
+              status: r.status || "",
+              recordedBy: r.recorded_by || "",
+              date: r.created_at,
+              timestamp: r.created_at
+            });
           });
-        });
+          if (rows.length < pageSize) break;
+          offset += pageSize;
+        }
         return { ok: true, receiptsByInvoice };
       } catch (err) {
         return { ok: false, receiptsByInvoice: {}, error: err };
