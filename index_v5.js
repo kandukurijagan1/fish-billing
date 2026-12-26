@@ -16351,31 +16351,23 @@ window.shareInvoicePdfNative = async function(details, btnEl = null, force1Click
     return true;
   }
 
-  const existingPdfUrl = details.pdfUrl || details.googleDriveUrl || details.viewUrl || details.details?.pdfUrl || '';
-  if (!existingPdfUrl && typeof generateInvoicePdfBlob === 'function') {
-    try {
-      if (typeof showFloatingToast === 'function') {
-        showFloatingToast(`⏳ Saving Invoice #${details.invoiceNo} PDF to Google Drive for WhatsApp...`, "info", 4000);
-      }
-      const pdfRes = await generateInvoicePdfBlob(details);
-      if (pdfRes && pdfRes.pdfUrl) {
-        details.pdfUrl = pdfRes.pdfUrl;
-        if (details.details) details.details.pdfUrl = pdfRes.pdfUrl;
-      }
-    } catch (pdfErr) {
-      console.warn("Pre-WhatsApp PDF upload note:", pdfErr?.message || pdfErr);
-    }
-  }
-
+  // Open WhatsApp IMMEDIATELY on user click so browsers never block the popup or stall for 10s!
   const fullShareText = typeof generateWhatsAppInvoiceMessage === 'function'
     ? generateWhatsAppInvoiceMessage(details)
     : formatInvoiceWhatsAppSummary(details);
 
   const waUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(fullShareText)}`;
 
-  // FALLBACK: When Bot is Offline / Disconnected, open manual 1-Click WhatsApp
+  // If no Drive PDF link exists yet, start uploading in the background so it is cached for future shares
+  const existingPdfUrl = details.pdfUrl || details.googleDriveUrl || details.viewUrl || details.details?.pdfUrl || '';
+  if (!existingPdfUrl && typeof generateInvoicePdfBlob === 'function') {
+    generateInvoicePdfBlob(details).catch(() => {});
+  }
+
+  // Open WhatsApp immediately (fallback to same-tab redirect if popup blocked on mobile)
   try {
-    window.open(waUrl, '_blank');
+    const win = window.open(waUrl, '_blank');
+    if (!win) window.location.href = waUrl;
     showFloatingToast(`📲 WhatsApp opened for ${primaryName} (+${cleanPhone})!`, "success", 4000);
   } catch (openErr) {
     console.warn("Direct window.open blocked, redirecting location:", openErr);
