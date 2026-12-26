@@ -1,14 +1,4 @@
 User-agent: *
-Disallow: /
+Allow: /
 
-User-agent: Googlebot
-Disallow: /
-
-User-agent: Bingbot
-Disallow: /
-
-User-agent: Twitterbot
-Disallow: /
-
-User-agent: facebookexternalhit
-Disallow: /
+Sitemap: https://aaryanaqua.netlify.app/sitemap.xml
