@@ -10,9 +10,9 @@ services:
       - key: NODE_ENV
         value: production
       - key: SUPABASE_URL
-        value: https://tfncblvaaemkbtvqnpdn.supabase.co
+        value: https://ynlkftlvksptaxtpmhkg.supabase.co
       - key: SUPABASE_ANON_KEY
-        value: sb_publishable_D7LL7bdXwN1kEUeV3JEygQ_AdM_366s
+        value: sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A
       - key: PORT
         value: 5000
     disk:

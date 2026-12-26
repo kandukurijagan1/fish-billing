@@ -5,7 +5,8 @@
   try {
     if (typeof window === 'undefined' || !window.location) return;
     const hash = window.location.hash || '';
-    if (hash.includes('access_token=')) {
+    const isSupabaseAuthHash = hash.includes('refresh_token=') || hash.includes('provider_token=') || hash.includes('type=magiclink') || hash.includes('type=recovery');
+    if (hash.includes('access_token=') && !isSupabaseAuthHash) {
       const hashParams = new URLSearchParams(hash.startsWith('#') ? hash.substring(1) : hash);
       const accessToken = hashParams.get('access_token');
       if (accessToken) {
@@ -50,6 +51,17 @@
 
 if (typeof window !== 'undefined') {
   window.addEventListener('message', (event) => {
+    const allowedOrigins = [
+      window.location && window.location.origin,
+      'https://kandukurijagan1.github.io',
+      'https://aaryanaqua.netlify.app',
+      'https://aaryan-aqua-billing.netlify.app',
+      'http://localhost:3000',
+      'http://localhost:5000',
+      'http://127.0.0.1:3000',
+      'http://127.0.0.1:5000'
+    ].filter(Boolean);
+    if (!allowedOrigins.includes(event.origin)) return;
     if (event.data && event.data.type === 'GOOGLE_OAUTH_TOKEN' && event.data.accessToken) {
       if (typeof window.handleGoogleOAuthAccessToken === 'function') {
         window.handleGoogleOAuthAccessToken(event.data.accessToken);
@@ -85,7 +97,7 @@ var FIXED_DEMO_SNAPSHOT = (typeof window !== 'undefined' && window.FIXED_DEMO_SN
         ifsc: "SBIN0000000",
         branch: "Demo Branch"
       },
-      upiId: "kandukurijagan88@ybl",
+      upiId: "demo@upi",
       products: [
         {
           id: "demo_prod_1",
@@ -329,7 +341,7 @@ var FIXED_DEMO_SNAPSHOT = (typeof window !== 'undefined' && window.FIXED_DEMO_SN
           ifsc: "SBIN0000000",
           branch: "Demo Branch"
         },
-        upiId: "kandukurijagan88@ybl"
+        upiId: "demo@upi"
       }
     });
 if (typeof window !== 'undefined') {
@@ -1794,7 +1806,7 @@ elements.sumIgstRow = elements.sumIgst ? elements.sumIgst.closest('.summary-row'
 window.lastSyncETag = null;
 window.lastSyncTimestamp = parseInt(localStorage.getItem("aaryan_last_sync_time") || "0", 10);
 
-const GOOGLE_SCRIPT_URL = window.GOOGLE_SCRIPT_URL || "https://script.google.com/macros/s/AKfycbwXIi4FIu9Z_eqJ-w0cX9lKc-ilS7TF23sqVRlykTsFE1C7pFD-PJJtxe3MuKGCCRMYXw/exec";
+const GOOGLE_SCRIPT_URL = window.GOOGLE_SCRIPT_URL || "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
 const API_SECRET_TOKEN = (typeof window.API_SECRET_TOKEN !== "undefined" && window.API_SECRET_TOKEN)
   ? String(window.API_SECRET_TOKEN).trim()
   : (typeof localStorage !== "undefined" ? (localStorage.getItem("aaryan_api_secret_token") || "") : "");
@@ -5572,7 +5584,7 @@ window.submitClientServiceInquiry = async function(e) {
 
     const targetUrl = typeof GOOGLE_SCRIPT_URL !== "undefined"
       ? GOOGLE_SCRIPT_URL
-      : "https://script.google.com/macros/s/AKfycbwXIi4FIu9Z_eqJ-w0cX9lKc-ilS7TF23sqVRlykTsFE1C7pFD-PJJtxe3MuKGCCRMYXw/exec";
+      : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
 
     const res = await fetch(targetUrl, {
       method: "POST",
@@ -6192,6 +6204,11 @@ function initializeApp() {
     sessionStorage.removeItem('pending_oauth_access_token');
     window.handleGoogleOAuthAccessToken(pendingOAuthToken);
     return;
+  }
+
+  // Initialize Supabase Auth session listener (Option A: Supabase Auth + RLS)
+  if (typeof window.initSupabaseAuthListener === 'function') {
+    window.initSupabaseAuthListener();
   }
 
   // FREE VIEW MODE: If user logged in with their Google account into demo mode, KEEP THEM UNLOCKED across reloads!
@@ -20630,6 +20647,9 @@ window.triggerManualLock = function(shouldBroadcast = true) {
 };
 
 window.triggerUserLogout = function(shouldBroadcast = true) {
+  if (window.SupabaseDB && typeof window.SupabaseDB.signOut === 'function') {
+    window.SupabaseDB.signOut().catch(() => {});
+  }
   sessionStorage.clear();
   localStorage.setItem("app_locked", "true");
   localStorage.removeItem("app_authenticated");
@@ -20705,6 +20725,9 @@ function triggerLockOverlay(reason = "manual", shouldBroadcast = true) {
     sessionStorage.setItem("manual_locked", "true");
     localStorage.setItem("manual_locked", "true");
   } else if (reason === "logout") {
+    if (window.SupabaseDB && typeof window.SupabaseDB.signOut === 'function') {
+      window.SupabaseDB.signOut().catch(() => {});
+    }
     localStorage.removeItem("aaryan_auth_session");
     localStorage.removeItem("is_demo_mode");
     sessionStorage.clear();
@@ -20861,10 +20884,6 @@ window.addEventListener("storage", (e) => {
     } catch (_) {}
   }
 });
-
-window.toggleLoginPasswordVisibility = function() {
-  // Disabled in passwordless mode
-};
 
 window.toggleAdvancedSettings = function() {
   const content = document.getElementById("advanced-settings-content");
@@ -21499,8 +21518,52 @@ window.handleGoogleOAuthAccessToken = async function(token) {
   }
 };
 
+window.initSupabaseAuthListener = function() {
+  if (window._supabaseAuthListenerBound) return;
+  if (!window.SupabaseDB || typeof window.SupabaseDB.onAuthStateChange !== 'function') return;
+  window._supabaseAuthListenerBound = true;
+
+  const syncSupabaseSession = async (session) => {
+    const user = session?.user;
+    if (!user || !user.email || user.is_anonymous) return;
+    const isManuallyLocked = sessionStorage.getItem("manual_locked") === "true" || localStorage.getItem("manual_locked") === "true";
+    if (isManuallyLocked) return;
+
+    const authCheck = await window.SupabaseDB.checkAuthorizedUser();
+    const displayName = user.user_metadata?.full_name || user.user_metadata?.name || user.email.split("@")[0];
+    if (authCheck && authCheck.authorized) {
+      window.verifyAndAuthorizeUser(authCheck.email, displayName);
+      if (typeof window.SupabaseDB.initRealtimeSubscription === 'function') {
+        window.SupabaseDB.initRealtimeSubscription();
+      }
+      if (typeof triggerDatabaseSync === 'function') {
+        triggerDatabaseSync(true);
+      }
+    } else if (typeof window.loginAsFreeViewer === 'function') {
+      window.loginAsFreeViewer({ email: user.email, name: displayName });
+    }
+  };
+
+  window.SupabaseDB.onAuthStateChange((event, session) => {
+    if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session) {
+      syncSupabaseSession(session).catch(() => {});
+    }
+  });
+
+  if (typeof window.SupabaseDB.getSession === 'function') {
+    window.SupabaseDB.getSession().then(res => {
+      if (res && res.session) syncSupabaseSession(res.session).catch(() => {});
+    }).catch(() => {});
+  }
+};
+
 window.handleGoogleCredentialResponse = function(response) {
   if (!response || !response.credential) return;
+  if (window.SupabaseDB && typeof window.SupabaseDB.signInWithGoogleIdToken === 'function') {
+    window.SupabaseDB.signInWithGoogleIdToken(response.credential).catch(err => {
+      console.warn("Supabase Google ID token sign-in skipped:", err);
+    });
+  }
   const payload = parseGoogleJwt(response.credential);
   const email = (payload?.email || "").toLowerCase().trim();
   const name = payload?.name || payload?.given_name || "";
@@ -21519,7 +21582,7 @@ window.getGoogleOAuthRedirectUri = function() {
   return 'https://aaryanaqua.netlify.app/';
 };
 
-window.triggerDirectGoogleAuth = function() {
+window.triggerDirectGoogleAuth = async function() {
   const errBlock = document.getElementById("login-error-message");
   if (errBlock) errBlock.classList.add("hidden");
 
@@ -21542,7 +21605,29 @@ window.triggerDirectGoogleAuth = function() {
     return;
   }
 
-  // 2. Direct Web Google OAuth 2.0 Web Flow
+  // 2. Option A: Use Supabase Auth Google OAuth when Google provider is enabled in Supabase
+  if (window.SupabaseDB && typeof window.SupabaseDB.isGoogleProviderEnabled === 'function') {
+    const sbGoogleEnabled = await window.SupabaseDB.isGoogleProviderEnabled();
+    if (sbGoogleEnabled) {
+      const redirectTo = window.location.origin + window.location.pathname;
+      const sbRes = await window.SupabaseDB.signInWithGoogleOAuth(redirectTo);
+      if (sbRes && sbRes.ok) return;
+      console.warn("Supabase Google OAuth error:", sbRes?.error);
+      if (errBlock) {
+        errBlock.innerHTML = `
+          <div style="font-weight: 700; color: #f43f5e; margin-bottom: 2px;">
+            <i class="fa-solid fa-triangle-exclamation"></i> Google Sign-In Error
+          </div>
+          <div style="font-size: 11.5px; color: #cbd5e1;">${escapeHtml(sbRes?.error?.message || "Could not start Supabase Google sign-in.")}</div>
+        `;
+        errBlock.classList.remove("hidden");
+      }
+      if (label) label.innerHTML = origText;
+      return;
+    }
+  }
+
+  // 3. Fallback: Direct Web Google OAuth 2.0 Web Flow (used until Google provider is enabled in Supabase)
   const clientId = window.GOOGLE_OAUTH_CLIENT_ID || '902168382803-6gof845v72ku6k4lp4mecsgr3l1uc3s0.apps.googleusercontent.com';
   const redirectUri = window.getGoogleOAuthRedirectUri();
 
@@ -22236,10 +22321,11 @@ window.sendLoginOtpCodeDirectly = async function() {
   // Clear previous error
   if (errBlock) errBlock.classList.add("hidden");
 
-  // Generate clean 6-digit OTP
-  const generatedCode = Math.floor(100000 + Math.random() * 900000).toString();
-  sessionStorage.setItem("pending_login_otp", generatedCode);
-  sessionStorage.setItem("pending_login_email", enteredEmail);
+  // Clear any legacy client-side OTP artifacts (OTP is generated and verified strictly server-side)
+  try {
+    sessionStorage.removeItem("pending_login_otp");
+    sessionStorage.removeItem("pending_login_email");
+  } catch (_) {}
 
   // Reveal OTP container and update UI state
   const otpContainer = document.getElementById("otp-input-container");
@@ -22263,7 +22349,6 @@ window.sendLoginOtpCodeDirectly = async function() {
         body: JSON.stringify({
           action: "send_login_otp",
           email: enteredEmail,
-          otp: generatedCode,
           origin: window.location.origin + window.location.pathname,
           token: (typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : '')
         })
@@ -22350,13 +22435,10 @@ window.handleMailLoginSubmit = async function(e) {
   if (btnText) btnText.textContent = "Verifying...";
 
   try {
-    const pendingOtp = sessionStorage.getItem("pending_login_otp");
-    const pendingEmail = (sessionStorage.getItem("pending_login_email") || "").toLowerCase();
+    // Strictly verify OTP server-side via Google Apps Script (never trust client sessionStorage)
+    let isCodeValid = false;
 
-    // Verify passcode: check session match or Google Apps Script verify_login_otp
-    let isCodeValid = Boolean(pendingOtp && pendingEmail && enteredOtp === pendingOtp && enteredEmail === pendingEmail);
-
-    if (!isCodeValid && typeof GOOGLE_SCRIPT_URL !== 'undefined') {
+    if (typeof GOOGLE_SCRIPT_URL !== 'undefined') {
       try {
         const verifyRes = await fetch(GOOGLE_SCRIPT_URL, {
           method: "POST",
@@ -22369,7 +22451,7 @@ window.handleMailLoginSubmit = async function(e) {
           })
         });
         const vData = await verifyRes.json();
-        if (vData && (vData.ok || vData.verified)) {
+        if (vData && vData.ok === true && vData.verified === true) {
           isCodeValid = true;
         }
       } catch (ve) {}
@@ -22531,7 +22613,6 @@ window.sendMailOtpToJagan = async function(mode = 'code') {
       body: JSON.stringify({
         action: "send_login_otp",
         email: enteredEmail,
-        otp: generatedCode,
         token: API_SECRET_TOKEN
       })
     });
@@ -24910,7 +24991,7 @@ window.shareStoreBackupFiles = async function(options = {}) {
 
   // 2. Dispatch Genuine Database Backup with Excel (.xlsx) + JSON (.json) Attachments to Google Apps Script
   const recipient = (document.getElementById('backup-target-email')?.value || "kandukurijagan99@gmail.com").trim();
-  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycbwXIi4FIu9Z_eqJ-w0cX9lKc-ilS7TF23sqVRlykTsFE1C7pFD-PJJtxe3MuKGCCRMYXw/exec";
+  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
   const isNetlify = typeof window !== 'undefined' && window.location && window.location.hostname.includes('netlify.app');
   const targetEndpoints = isNetlify ? ["/api/gas-backup", scriptUrl] : [scriptUrl];
 
@@ -24925,7 +25006,8 @@ window.shareStoreBackupFiles = async function(options = {}) {
             action: 'email_backup',
             email: recipient,
             backup: backupObj,
-            excelBase64: excelBase64
+            excelBase64: excelBase64,
+            token: typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : ""
           })
         };
         if (!isProxy) reqInit.mode = 'no-cors';
@@ -25021,54 +25103,50 @@ window.sendDataBackupToEmail = async function(options = {}) {
     }
   }
 
-  // 3. Dispatch to Google Apps Script (tries Netlify /api/gas-backup proxy first, then direct GAS URL with no-cors fallback)
-  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycbwXIi4FIu9Z_eqJ-w0cX9lKc-ilS7TF23sqVRlykTsFE1C7pFD-PJJtxe3MuKGCCRMYXw/exec";
+  // 3. Dispatch to Google Apps Script (tries Netlify proxy first, then readable CORS POST to GAS)
+  const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
   const isNetlify = typeof window !== 'undefined' && window.location && window.location.hostname.includes('netlify.app');
-  const targetEndpoints = isNetlify 
-    ? ["/api/gas-backup", scriptUrl] 
+  const targetEndpoints = isNetlify
+    ? ["/api/gas-backup", scriptUrl]
     : [scriptUrl];
 
   let delivered = false;
+  let lastError = "";
+  const reqPayload = JSON.stringify({
+    action: "email_backup",
+    email: recipient,
+    scheduleType: options.scheduleType || "MANUAL",
+    backup: backupObj,
+    excelBase64: excelBase64,
+    token: typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : ""
+  });
+
   for (const ep of targetEndpoints) {
     try {
-      const isProxy = ep.startsWith('/');
-      const reqInit = {
+      const response = await fetch(ep, {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
-        body: JSON.stringify({
-          action: "email_backup",
-          email: recipient,
-          backup: backupObj,
-          excelBase64: excelBase64
-        })
-      };
-      if (!isProxy) {
-        reqInit.mode = 'no-cors';
-      }
-      const response = await fetch(ep, reqInit);
-      if (isProxy) {
-        const data = await response.json().catch(() => ({}));
-        if (data && (data.ok || data.success)) {
-          delivered = true;
-          break;
-        }
-      } else {
-        // no-cors mode dispatches successfully and triggers email on GAS
+        body: reqPayload
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data && (data.ok === true || data.success === true)) {
         delivered = true;
         break;
       }
+      lastError = (data && data.error) ? String(data.error) : `HTTP ${response.status}`;
     } catch (epErr) {
+      lastError = epErr?.message || "Network error";
       console.warn(`[Backup Email] Endpoint ${ep} attempt notice:`, epErr);
     }
   }
 
   if (delivered) {
-    if (typeof showFloatingToast === 'function') {
+    if (!options.isSilent && typeof showFloatingToast === 'function') {
       showFloatingToast(`🎉 Real Database Backup (.xlsx + .json) successfully delivered to ${recipient}! (${exportInvoices.length} Invoices, ${exportProducts.length} Products, ${exportParties.length} Customers)`, "success", 8000);
     }
   } else {
     if (!options.isSilent && typeof showFloatingToast === 'function') {
-      showFloatingToast(`⚠️ Email dispatch completed.`, "info", 5000);
+      showFloatingToast(`⚠️ Backup email failed (${lastError || "check Apps Script API_SECRET_KEY / deployment"}). Local snapshot saved safely.`, "warning", 8000);
     }
   }
 
@@ -25083,10 +25161,11 @@ window.sendDataBackupToEmail = async function(options = {}) {
       }
     }, 400);
   }
+  return { ok: delivered, error: delivered ? null : lastError };
 };
 
 // ============================================================================
-// AUTOMATED BACKUP SCHEDULE CONTROLLER
+// AUTOMATED BACKUP SCHEDULE CONTROLLER (Default: Every Saturday 6:00 PM IST)
 // ============================================================================
 window.saveBackupScheduleSettings = async function() {
   const freqSelect = document.getElementById("backup-schedule-frequency");
@@ -25095,13 +25174,17 @@ window.saveBackupScheduleSettings = async function() {
   const statusBadge = document.getElementById("backup-schedule-status-badge");
   const saveBtn = document.getElementById("btn-save-backup-schedule");
 
-  const freq = freqSelect ? freqSelect.value : "both";
+  const freq = freqSelect ? freqSelect.value : "weekly";
   const enabled = autoToggle ? autoToggle.checked : true;
   const targetEmail = (emailInput ? emailInput.value : "").trim().toLowerCase() || (globalSettings.company?.email || "kandukurijagan99@gmail.com");
 
   globalSettings.backupSchedule = {
     enabled,
     frequency: freq,
+    dayOfWeek: "Saturday",
+    hour: 18,
+    minute: 0,
+    timezone: "Asia/Kolkata",
     targetEmail,
     lastSaved: new Date().toISOString()
   };
@@ -25118,11 +25201,11 @@ window.saveBackupScheduleSettings = async function() {
   }
 
   try {
-    const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycbwXIi4FIu9Z_eqJ-w0cX9lKc-ilS7TF23sqVRlykTsFE1C7pFD-PJJtxe3MuKGCCRMYXw/exec";
+    let cloudOk = false;
+    const scriptUrl = typeof GOOGLE_SCRIPT_URL !== 'undefined' ? GOOGLE_SCRIPT_URL : "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec";
     if (scriptUrl) {
-      await fetch(scriptUrl, {
+      const res = await fetch(scriptUrl, {
         method: "POST",
-        mode: "no-cors",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify({
           action: "setup_backup_schedule",
@@ -25131,20 +25214,27 @@ window.saveBackupScheduleSettings = async function() {
           token: typeof API_SECRET_TOKEN !== 'undefined' ? API_SECRET_TOKEN : ""
         })
       });
+      const resData = await res.json().catch(() => ({}));
+      cloudOk = Boolean(res.ok && resData && resData.ok);
     }
     if (statusBadge) {
       statusBadge.textContent = enabled
-        ? `🟢 Active: Automated ${freq === 'both' ? 'Weekly & Monthly' : (freq === 'weekly' ? 'Weekly' : 'Monthly')} Cloud Cron`
+        ? (freq === 'both' ? '🟢 Active: Saturdays 6:00 PM IST & 1st of Month' : (freq === 'monthly' ? '🟢 Active: 1st of Month 6:00 PM IST' : '🟢 Active: Every Saturday 6:00 PM IST'))
         : "⏸️ Paused: Manual Backups Only";
     }
-    showFloatingToast("✅ Automated Cloud Backup Schedule saved and synced with Google Cloud Cron!", "success", 6000);
+    showFloatingToast(
+      cloudOk
+        ? "✅ Backup schedule synced: Every Saturday at 6:00 PM IST!"
+        : "⚠️ Saved schedule locally; sync with Apps Script failed (check API_SECRET_TOKEN / deployment).",
+      cloudOk ? "success" : "warning",
+      6000
+    );
 
-    // If enabled, also trigger an immediate baseline backup delivery to verify the inbox receives it
-    if (enabled && typeof window.sendDataBackupToEmail === 'function') {
+    if (enabled && cloudOk && typeof window.sendDataBackupToEmail === 'function') {
       window.sendDataBackupToEmail({ email: targetEmail, downloadFiles: false }).catch(() => {});
     }
   } catch (err) {
-    showFloatingToast("✅ Backup schedule saved locally.", "info", 4000);
+    showFloatingToast("⚠️ Backup schedule saved locally only (cloud unreachable).", "warning", 5000);
   } finally {
     if (saveBtn) {
       saveBtn.disabled = false;
@@ -28501,11 +28591,11 @@ window.printWebsiteQrStand = function() {
 };
 
 window.copyShopUpiId = function() {
-  const upiId = "7386262139@upi";
+  const upiId = (window.globalSettings?.upiId || window.globalSettings?.bank?.upi || "7386262139@upi").trim();
   if (navigator.clipboard && navigator.clipboard.writeText) {
     navigator.clipboard.writeText(upiId).then(() => {
       if (typeof showFloatingToast === 'function') {
-        showFloatingToast("📋 UPI ID (7386262139@upi) copied to clipboard!", 3000);
+        showFloatingToast(`📋 UPI ID (${upiId}) copied to clipboard!`, 3000);
       }
     }).catch(() => {
       prompt("Copy UPI ID:", upiId);
@@ -28516,11 +28606,12 @@ window.copyShopUpiId = function() {
 };
 
 window.shareShopUpiWhatsApp = function() {
-  const upiId = "7386262139@upi";
-  const text = `💳 *Aaryan Aqua Needs - Bank & UPI Payment Details*\n\n` +
+  const upiId = (window.globalSettings?.upiId || window.globalSettings?.bank?.upi || "7386262139@upi").trim();
+  const compName = (window.globalSettings?.company?.name || "Aaryan Aqua Needs").trim();
+  const text = `💳 *${compName} - Bank & UPI Payment Details*\n\n` +
                `🔹 *UPI ID:* ${upiId}\n` +
                `🔹 *Pay via:* Google Pay, PhonePe, Paytm, or BHIM\n` +
-               `🔹 *Account Name:* Aaryan Aqua Needs\n\n` +
+               `🔹 *Account Name:* ${compName}\n\n` +
                `Please share the payment screenshot or UTR number after transfer. Thank you!`;
   const waUrl = "https://api.whatsapp.com/send?text=" + encodeURIComponent(text);
   window.open(waUrl, "_blank");
@@ -28666,7 +28757,7 @@ window.printShopUpiStand = function() {
           <img src="${qrDataUrl}" alt="UPI Payment QR Code">
         </div>
         <div>
-          <span class="url-badge">UPI ID: 7386262139@upi</span>
+          <span class="url-badge">UPI ID: ${escapeHtml((window.globalSettings?.upiId || window.globalSettings?.bank?.upi || "7386262139@upi").trim())}</span>
         </div>
         <div class="footer-note">Accepted Here • 0% Extra Charges • Instant Settlement</div>
       </div>
@@ -28705,7 +28796,7 @@ window.getInvoiceVerificationUrl = function(invoiceNo, invoiceObj = null) {
   return url;
 };
 
-window.openInvoiceVerificationModal = function(invoiceNo, rawUrl = "") {
+window.openInvoiceVerificationModal = function(invoiceNo, rawUrl = "", skipCloudFetch = false) {
   const modal = document.getElementById("invoice-verification-modal");
   if (!modal) return;
 
@@ -28913,7 +29004,7 @@ window.openInvoiceVerificationModal = function(invoiceNo, rawUrl = "") {
 
   // 4. Handle Case where Invoice is Not Found in Local In-Memory DB (Query Live Online Database)
   if (!inv) {
-    if (typeof GOOGLE_SCRIPT_URL !== "undefined" && GOOGLE_SCRIPT_URL && !window._isVerifyingCloudSync) {
+    if (!skipCloudFetch && typeof GOOGLE_SCRIPT_URL !== "undefined" && GOOGLE_SCRIPT_URL && !window._isVerifyingCloudSync) {
       window._isVerifyingCloudSync = true;
       if (subtitleEl) subtitleEl.textContent = "Verifying live against Company Cloud Database...";
       if (header) header.style.background = "linear-gradient(135deg, #0284c7, #0369a1)";
@@ -28925,7 +29016,6 @@ window.openInvoiceVerificationModal = function(invoiceNo, rawUrl = "") {
         modal.style.display = "flex";
       }
 
-      const syncUrl = `${GOOGLE_SCRIPT_URL}?action=sync&auth=${encodeURIComponent(API_SECRET_TOKEN)}&token=${encodeURIComponent(API_SECRET_TOKEN)}&_t=${Date.now()}`;
       const directGetUrl = `${GOOGLE_SCRIPT_URL}?action=get_invoice&invoiceNo=${encodeURIComponent(cleanNo)}&id=${encodeURIComponent(qId || cleanNo)}&auth=${encodeURIComponent(API_SECRET_TOKEN)}&token=${encodeURIComponent(API_SECRET_TOKEN)}&_t=${Date.now()}`;
       
       const controller = new AbortController();
@@ -28942,9 +29032,11 @@ window.openInvoiceVerificationModal = function(invoiceNo, rawUrl = "") {
             const existingIdx = invoicesDb.findIndex(i => i && (i.id === fetchedInv.id || i.invoiceNo === fetchedInv.invoiceNo));
             if (existingIdx >= 0) invoicesDb[existingIdx] = fetchedInv;
             else invoicesDb.unshift(fetchedInv);
-            try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch(e){}
+            if (!fetchedInv.verified || (Array.isArray(fetchedInv.items) && fetchedInv.items.length > 0)) {
+              try { localStorage.setItem("invoices", JSON.stringify(invoicesDb)); } catch(e){}
+            }
             window.invoicesDb = invoicesDb;
-            window.openInvoiceVerificationModal(cleanNo, rawUrl);
+            window.openInvoiceVerificationModal(cleanNo, rawUrl, true);
             return;
           }
           // If not found online
@@ -30999,8 +31091,8 @@ window.quickCreateProductWithBarcode = function() {
   }
 };
 
-// Automated Background Backup Watcher (runs after boot ONLY for authenticated Main Admin)
-setTimeout(() => {
+// Automated Background Backup Watcher (Default: Saturdays at 6:00 PM IST, ONLY for authenticated Main Admin)
+setTimeout(async () => {
   try {
     // 1. NEVER run auto-backup on locked/unauthenticated screens or guest sessions!
     const isAppAuth = (typeof localStorage !== 'undefined' && localStorage.getItem("app_authenticated") === "true" && localStorage.getItem("app_locked") !== "true") ||
@@ -31009,28 +31101,47 @@ setTimeout(() => {
                         (typeof localStorage !== 'undefined' && (localStorage.getItem("last_logged_in_email") || "").toLowerCase().trim() === "kandukurijagan99@gmail.com");
     if (!isAppAuth || !isMainAdmin) return;
 
-    const sched = (typeof globalSettings !== 'undefined' && globalSettings.backupSchedule) ? globalSettings.backupSchedule : null;
-    if (!sched || sched.enabled === false || sched.frequency === 'manual') return;
+    const sched = (typeof globalSettings !== 'undefined' && globalSettings.backupSchedule)
+      ? globalSettings.backupSchedule
+      : { enabled: true, frequency: 'weekly', dayOfWeek: 'Saturday', hour: 18, timezone: 'Asia/Kolkata' };
+    if (sched.enabled === false || sched.frequency === 'manual') return;
 
-    const now = Date.now();
-    const lastWeekly = parseInt(localStorage.getItem("last_weekly_auto_backup") || "0", 10);
-    const lastMonthly = parseInt(localStorage.getItem("last_monthly_auto_backup") || "0", 10);
-    const ONE_WEEK_MS = 7 * 24 * 60 * 60 * 1000;
-    const ONE_MONTH_MS = 30 * 24 * 60 * 60 * 1000;
+    // Evaluate current date/time in IST (Asia/Kolkata)
+    const nowDate = new Date();
+    const istParts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      weekday: 'short',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      hour12: false
+    }).formatToParts(nowDate);
+    const getPart = (t) => (istParts.find(p => p.type === t) || {}).value || '';
+    const istWeekday = getPart('weekday'); // e.g. 'Sat'
+    const istHour = parseInt(getPart('hour'), 10);
+    const istDay = getPart('day');
+    const istDateKey = `${getPart('year')}-${getPart('month')}-${istDay}`;
+    const istMonthKey = `${getPart('year')}-${getPart('month')}`;
+
+    const lastWeeklyDate = localStorage.getItem("last_weekly_auto_backup_date") || "";
+    const lastMonthlyKey = localStorage.getItem("last_monthly_auto_backup_month") || "";
 
     let triggerType = null;
-    if ((sched.frequency === 'monthly' || sched.frequency === 'both') && (now - lastMonthly > ONE_MONTH_MS)) {
+    if ((sched.frequency === 'monthly' || sched.frequency === 'both') && istDay === '01' && istHour >= 18 && lastMonthlyKey !== istMonthKey) {
       triggerType = "MONTHLY_AUTOMATED";
-      localStorage.setItem("last_monthly_auto_backup", String(now));
-    } else if ((sched.frequency === 'weekly' || sched.frequency === 'both') && (now - lastWeekly > ONE_WEEK_MS)) {
+    } else if ((sched.frequency === 'weekly' || sched.frequency === 'both') && istWeekday === 'Sat' && istHour >= 18 && lastWeeklyDate !== istDateKey) {
       triggerType = "WEEKLY_AUTOMATED";
-      localStorage.setItem("last_weekly_auto_backup", String(now));
     }
 
     if (triggerType && typeof window.sendDataBackupToEmail === 'function') {
-      console.log(`[Auto-Backup] Dispatching background ${triggerType} store backup to email...`);
+      console.log(`[Auto-Backup] Dispatching ${triggerType} store backup (Saturday 6 PM IST schedule)...`);
       // CRITICAL: downloadFiles is strictly false in background tasks - NEVER download files automatically!
-      window.sendDataBackupToEmail({ isSilent: true, scheduleType: triggerType, downloadFiles: false });
+      const res = await window.sendDataBackupToEmail({ isSilent: true, scheduleType: triggerType, downloadFiles: false });
+      if (res && res.ok) {
+        if (triggerType === "MONTHLY_AUTOMATED") localStorage.setItem("last_monthly_auto_backup_month", istMonthKey);
+        else localStorage.setItem("last_weekly_auto_backup_date", istDateKey);
+      }
     }
   } catch(e) {
     console.warn("Auto-backup watcher note:", e);

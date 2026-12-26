@@ -43,6 +43,18 @@
     return isNaN(num) ? "0.00" : num.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   }
 
+  function normalizeWaPhone(phone) {
+    const digits = String(phone || "").replace(/[^0-9]/g, "");
+    if (!digits) return "";
+    if (digits.length === 10) return "91" + digits;
+    if (digits.length === 11 && digits.startsWith("0")) return "91" + digits.slice(1);
+    return digits;
+  }
+
+  function getStoreUpiId() {
+    return (window.globalSettings?.upiId || window.globalSettings?.bank?.upi || "7386262139@upi").trim();
+  }
+
   // --- 1. CORE SELF-HEALING & INSTALLMENT RECONCILIATION ENGINE ---
   window.ensureInvoicePaymentHistory = function (inv) {
     if (!inv) return [];
@@ -136,13 +148,14 @@
     }
     if (!invoiceId) return { ok: false, error: "missing_id" };
 
-    const inv = (typeof invoicesDb !== "undefined" ? invoicesDb : []).find(
-      (i) => i.id === invoiceId || i.invoiceNo === invoiceId
+    const invList = Array.isArray(window.invoicesDb) ? window.invoicesDb : (typeof invoicesDb !== "undefined" && Array.isArray(invoicesDb) ? invoicesDb : []);
+    const inv = invList.find(
+      (i) => i && (i.id === invoiceId || i.invoiceNo === invoiceId)
     );
     if (!inv) return { ok: false, error: "not_found" };
 
     const amt = Number(paymentDetails.amount || 0);
-    if (amt <= 0) return { ok: false, error: "invalid_amount" };
+    if (isNaN(amt) || amt <= 0) return { ok: false, error: "invalid_amount" };
 
     const mode = paymentDetails.mode || "UPI / Online";
     const ref = paymentDetails.reference || paymentDetails.utr || "";
@@ -152,8 +165,10 @@
     const d = inv.details || inv;
     const currentTotal = Number(inv.total || d.total || d.grandTotal || 0);
     const existingPaid = Number(inv.paidAmount || d.paidAmount || 0);
-    const newPaid = Math.min(currentTotal, existingPaid + amt);
-    const newBalance = Math.max(0, currentTotal - newPaid);
+    const remainingBefore = Math.max(0, Math.round((currentTotal - existingPaid) * 100) / 100);
+    const appliedAmt = remainingBefore > 0 ? Math.min(amt, remainingBefore) : amt;
+    const newPaid = Math.min(currentTotal, Math.round((existingPaid + appliedAmt) * 100) / 100);
+    const newBalance = Math.max(0, Math.round((currentTotal - newPaid) * 100) / 100);
     const newStatus = newBalance <= 0.01 ? "Paid" : "Partial";
 
     // Run self-healing to ensure prior payments are numbered
@@ -164,7 +179,7 @@
       id: "pay_" + Date.now() + "_" + Math.floor(Math.random() * 1000),
       installmentNo: nextInstallmentNo,
       date: paidAt,
-      amount: amt,
+      amount: appliedAmt,
       mode: mode,
       reference: ref,
       note: note,
@@ -179,7 +194,7 @@
     // Update root and details fields
     inv.paidAmount = newPaid;
     inv.balanceDue = newBalance;
-    inv.balancePaid = (inv.balancePaid || 0) + amt;
+    inv.balancePaid = Math.round(((inv.balancePaid || 0) + appliedAmt) * 100) / 100;
     inv.paymentStatus = newStatus;
     inv.paymentMode = mode;
     inv.lastPaymentTime = paidAt;
@@ -188,7 +203,7 @@
     if (inv.details) {
       inv.details.paidAmount = newPaid;
       inv.details.balanceDue = newBalance;
-      inv.details.balancePaid = (inv.details.balancePaid || 0) + amt;
+      inv.details.balancePaid = Math.round(((inv.details.balancePaid || 0) + appliedAmt) * 100) / 100;
       inv.details.paymentStatus = newStatus;
       inv.details.paymentMode = mode;
       inv.details.lastPaymentTime = paidAt;
@@ -1108,7 +1123,8 @@
     const mode = modeSelect?.value || "UPI / QR Code";
     const ref = refInput?.value?.trim() || "";
     const note = noteInput?.value?.trim() || "";
-    const timestamp = dtInput?.value ? new Date(dtInput.value).toISOString() : new Date().toISOString();
+    const parsedDt = dtInput?.value ? new Date(dtInput.value) : new Date();
+    const timestamp = isNaN(parsedDt.getTime()) ? new Date().toISOString() : parsedDt.toISOString();
 
     let result = null;
     let targetInvIdForReceipt = selectedInvId;
@@ -1173,7 +1189,8 @@
 
   // --- 6. 1-CLICK WHATSAPP INSTALLMENT RECEIPT ---
   window.shareInstallmentReceiptWhatsApp = function (invId, instIdOrIdx) {
-    const inv = (typeof invoicesDb !== "undefined" ? invoicesDb : []).find(i => i && (i.id === invId || i.invoiceNo === invId));
+    const invList = Array.isArray(window.invoicesDb) ? window.invoicesDb : (typeof invoicesDb !== "undefined" && Array.isArray(invoicesDb) ? invoicesDb : []);
+    const inv = invList.find(i => i && (i.id === invId || i.invoiceNo === invId));
     if (!inv) return;
     const history = window.ensureInvoicePaymentHistory(inv);
     let inst = history.find(p => p && (p.id === instIdOrIdx || p.installmentNo === Number(instIdOrIdx)));
@@ -1214,13 +1231,14 @@
       `-----------------------------------\n` +
       `Thank you for your valued business! 🙏✨`;
 
-    if (phone && phone.length >= 10) {
-      window.open(`https://wa.me/91${phone}?text=${encodeURIComponent(text)}`, "_blank");
+    const waPhone = normalizeWaPhone(phone);
+    if (waPhone && waPhone.length >= 10) {
+      window.open(`https://wa.me/${waPhone}?text=${encodeURIComponent(text)}`, "_blank");
     } else {
       const customPhone = prompt("Enter customer WhatsApp phone number:", "");
       if (customPhone) {
-        const clean = customPhone.replace(/[^0-9]/g, "");
-        if (clean) window.open(`https://wa.me/91${clean}?text=${encodeURIComponent(text)}`, "_blank");
+        const cleanWa = normalizeWaPhone(customPhone);
+        if (cleanWa) window.open(`https://wa.me/${cleanWa}?text=${encodeURIComponent(text)}`, "_blank");
       }
     }
 
@@ -1229,200 +1247,18 @@
     }
   };
 
-  // --- 7. PRINTABLE A4 CUSTOMER STATEMENT ---
-  window.printCustomerStatement = function () {
-    if (!currentActiveCustomerStatement) return;
-    const s = currentActiveCustomerStatement;
-    const comp = (window.globalSettings && window.globalSettings.company) || {};
-    const bank = (window.globalSettings && window.globalSettings.bank) || {};
-    const upiId = (window.globalSettings && window.globalSettings.upiId) || "7386262139@upi";
-
-    const printWin = window.open("", "_blank", "width=900,height=950");
-    if (!printWin) {
-      window.print();
-      return;
-    }
-
-    const html = `
-      <!DOCTYPE html>
-      <html>
-      <head>
-        <title>Customer Account Statement - ${s.name}</title>
-        <style>
-          body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif; padding: 28px; color: #0f172a; margin: 0; }
-          .header-box { border-bottom: 2.5px solid #0284c7; padding-bottom: 14px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: flex-start; }
-          .company-name { font-size: 22px; font-weight: 800; color: #0284c7; letter-spacing: -0.5px; }
-          .company-sub { font-size: 11.5px; color: #475569; margin-top: 3px; max-width: 450px; line-height: 1.4; }
-          .statement-badge { font-size: 12px; font-weight: 700; background: #e0f2fe; color: #0369a1; padding: 4px 10px; border-radius: 6px; display: inline-block; margin-bottom: 6px; }
-          .cust-info-box { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px 16px; margin-bottom: 20px; display: flex; justify-content: space-between; gap: 16px; font-size: 12px; }
-          .kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 24px; }
-          .kpi { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; background: #ffffff; }
-          .kpi-label { font-size: 10px; font-weight: 700; text-transform: uppercase; color: #64748b; }
-          .kpi-val { font-size: 16px; font-weight: 800; margin-top: 3px; color: #0f172a; }
-          .section-title { font-size: 14px; font-weight: 800; color: #1e293b; margin: 18px 0 8px 0; display: flex; justify-content: space-between; }
-          table { width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 11.5px; }
-          th, td { border: 1px solid #e2e8f0; padding: 7px 9px; text-align: left; }
-          th { background: #f1f5f9; font-weight: 700; color: #475569; text-transform: uppercase; font-size: 10px; }
-          .text-right { text-align: right; }
-          .text-center { text-align: center; }
-          .bank-box { background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 8px; padding: 10px 14px; font-size: 11.5px; margin-top: 20px; display: flex; justify-content: space-between; align-items: center; }
-          @media print { body { padding: 0; } }
-        </style>
-      </head>
-      <body>
-        <div class="header-box">
-          <div>
-            <div class="company-name">${comp.name || "AARYAN AQUA NEEDS"}</div>
-            <div class="company-sub">
-              ${comp.tagline ? `<strong>${comp.tagline}</strong><br>` : ''}
-              ${(comp.address || "").replace(/\n/g, ', ')}<br>
-              Phone: ${comp.phones || "+91 74166 05652"} • Email: ${comp.email || "aaryanaquaneeds@gmail.com"}<br>
-              GSTIN: <strong>${comp.gstin || "37ACNFA4687Q1ZC"}</strong>
-            </div>
-          </div>
-          <div style="text-align: right;">
-            <div class="statement-badge">CUSTOMER ACCOUNT STATEMENT</div>
-            <div style="font-size: 12px; color: #475569; margin-top: 4px;">
-              <strong>Statement Date:</strong> ${new Date().toLocaleDateString("en-IN", { day: "2-digit", month: "short", year: "numeric" })}<br>
-              <strong>Statement Time:</strong> ${new Date().toLocaleTimeString("en-IN", { hour: "2-digit", minute: "2-digit", hour12: true })}
-            </div>
-          </div>
-        </div>
-
-        <div class="cust-info-box">
-          <div>
-            <div style="font-size: 14px; font-weight: 800; color: #0f172a;">${s.name}</div>
-            <div style="color: #64748b; margin-top: 3px;">
-              Phone: <strong>${s.phone || '—'}</strong><br>
-              Address: ${s.address || '—'}
-            </div>
-          </div>
-          <div style="text-align: right;">
-            <div>GSTIN: <strong>${s.gstin || 'Unregistered'}</strong></div>
-            <div style="margin-top: 3px;">Total Bills: <strong>${s.invoices.length}</strong></div>
-          </div>
-        </div>
-
-        <div class="kpi-row">
-          <div class="kpi">
-            <div class="kpi-label">Total Invoices</div>
-            <div class="kpi-val">${s.invoices.length}</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Total Purchases</div>
-            <div class="kpi-val" style="color: #0284c7;">₹ ${formatMoney(s.totalBilled)}</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Cleared / Received</div>
-            <div class="kpi-val" style="color: #16a34a;">₹ ${formatMoney(s.totalPaid)}</div>
-          </div>
-          <div class="kpi" style="${s.totalBalance > 0.01 ? 'border-color: #fca5a5; background: #fff5f5;' : 'border-color: #a7f3d0; background: #f0fdf4;'}">
-            <div class="kpi-label" style="color: ${s.totalBalance > 0.01 ? '#dc2626' : '#16a34a'};">Current Balance Due</div>
-            <div class="kpi-val" style="color: ${s.totalBalance > 0.01 ? '#dc2626' : '#16a34a'};">₹ ${formatMoney(s.totalBalance)}</div>
-          </div>
-        </div>
-
-        <div class="section-title">
-          <span>Invoices &amp; Billing History</span>
-          <span style="font-size: 11.5px; font-weight: normal; color: #64748b;">${s.invoices.length} bill(s)</span>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th>Invoice #</th>
-              <th>Bill Date &amp; Time</th>
-              <th class="text-right">Grand Total</th>
-              <th class="text-right">Paid Amount</th>
-              <th class="text-right">Balance Due</th>
-              <th class="text-center">Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${s.invoices.length === 0 ? '<tr><td colspan="6" class="text-center">No invoices recorded.</td></tr>' : s.invoices.map(inv => `
-              <tr>
-                <td style="font-weight: bold; color: #0284c7;">#${inv.invoiceNo || '—'}</td>
-                <td>${formatDateTime(inv.date || inv.invoiceDate)}</td>
-                <td class="text-right">₹ ${formatMoney(inv.total || inv.grandTotal)}</td>
-                <td class="text-right" style="color: #16a34a; font-weight: bold;">₹ ${formatMoney(inv.paidAmount)}</td>
-                <td class="text-right" style="color: ${(inv.balanceDue || 0) > 0.01 ? '#dc2626' : '#475569'}; font-weight: bold;">₹ ${formatMoney(inv.balanceDue)}</td>
-                <td class="text-center">${(inv.balanceDue || 0) <= 0.01 ? '<strong style="color: #16a34a;">PAID</strong>' : '<strong style="color: #dc2626;">PENDING</strong>'}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-
-        <div class="section-title">
-          <span>Payment Receipts &amp; Installments Log</span>
-          <span style="font-size: 11.5px; font-weight: normal; color: #64748b;">${s.payments.length} installment receipt(s)</span>
-        </div>
-        <table>
-          <thead>
-            <tr>
-              <th style="width: 70px;">Inst #</th>
-              <th>Payment Timestamp</th>
-              <th>Bill #</th>
-              <th class="text-right">Amount Received</th>
-              <th class="text-right">Balance After</th>
-              <th>Payment Mode</th>
-              <th>UTR / Reference / Note</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${s.payments.length === 0 ? '<tr><td colspan="6" class="text-center">No recorded payment receipts.</td></tr>' : s.payments.map(p => `
-              <tr>
-                <td style="font-weight: bold; color: #0284c7;">#${p.installmentNo || 1}</td>
-                <td>${formatDateTime(p.date)}</td>
-                <td style="font-weight: bold; color: #0284c7;">#${p.invoiceNo}</td>
-                <td class="text-right" style="color: #16a34a; font-weight: bold;">₹ ${formatMoney(p.amount)}</td>
-                <td class="text-right" style="color: ${(p.balanceAfter || 0) > 0.01 ? '#dc2626' : '#16a34a'}; font-weight: bold;">₹ ${formatMoney(p.balanceAfter || 0)}</td>
-                <td><strong>${p.mode}</strong></td>
-                <td>${p.reference || '—'} ${p.note && p.note !== '—' ? `(${p.note})` : ''}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-
-        ${s.totalBalance > 0.01 ? `
-          <div class="bank-box">
-            <div>
-              <strong>Bank Details for Settlement:</strong><br>
-              Bank: ${bank.name || 'State Bank of India'} • A/C No: ${bank.accountNo || '45413424177'} • IFSC: ${bank.ifsc || 'SBIN0000911'} (${bank.branch || 'Repalle'})<br>
-              Instant UPI ID: <strong>${upiId}</strong>
-            </div>
-            <div style="text-align: right;">
-              <span style="font-size: 13px; font-weight: 800; color: #dc2626;">Amount Payable: ₹ ${formatMoney(s.totalBalance)}</span>
-            </div>
-          </div>
-        ` : ''}
-
-        <div style="margin-top: 40px; display: flex; justify-content: space-between; font-size: 11px; color: #64748b;">
-          <div>Generated electronically by Aaryan Aqua Needs Billing System.</div>
-          <div style="text-align: right; border-top: 1px solid #cbd5e1; padding-top: 6px; width: 200px;">
-            Authorized Signatory
-          </div>
-        </div>
-        <script>window.onload = function() { window.print(); }</script>
-      </body>
-      </html>
-    `;
-
-    printWin.document.open();
-    printWin.document.write(html);
-    printWin.document.close();
-  };
-
-  // --- 8. WHATSAPP STATEMENT GENERATOR ---
+  // --- 7. WHATSAPP STATEMENT GENERATOR ---
   window.sendWhatsAppCustomerStatement = function () {
     if (!currentActiveCustomerStatement) return;
     const s = currentActiveCustomerStatement;
-    const cleanPhone = (s.phone || "").replace(/[^0-9]/g, "");
-    if (!cleanPhone) {
+    const waPhone = normalizeWaPhone(s.phone);
+    if (!waPhone) {
       if (typeof showFloatingToast === "function") showFloatingToast("⚠️ Customer has no registered phone number.", "warning");
       return;
     }
 
     const isDue = s.totalBalance > 0.01;
-    const realUpi = (window.globalSettings?.upiId || window.globalSettings?.bank?.upi || "7386262139@upi").trim();
+    const realUpi = getStoreUpiId();
     const upiLink = `upi://pay?pa=${realUpi}&pn=AaryanAquaNeeds&am=${s.totalBalance.toFixed(2)}&cu=INR&tn=AccountSettlement`;
 
     let text = `🙏 *Greetings from Aaryan Aqua Needs!* 🌊\n` +
@@ -1442,14 +1278,14 @@
     text += `-----------------------------------\n` +
       `Thank you for your valued partnership with us! 🙏✨`;
 
-    const url = `https://wa.me/91${cleanPhone}?text=${encodeURIComponent(text)}`;
+    const url = `https://wa.me/${waPhone}?text=${encodeURIComponent(text)}`;
     window.open(url, "_blank");
     if (typeof showFloatingToast === 'function') {
       showFloatingToast(`📲 Opened WhatsApp statement with prefilled bill & payment link for ${s.name}!`, "success", 4500);
     }
   };
 
-  // --- OFFICIAL PRINTABLE CUSTOMER STATEMENT OF ACCOUNT ---
+  // --- 8. OFFICIAL PRINTABLE CUSTOMER STATEMENT OF ACCOUNT ---
   window.printCustomerStatement = function (targetCustName) {
     let s = currentActiveCustomerStatement;
     if (targetCustName && (!s || s.name.toLowerCase() !== String(targetCustName).toLowerCase())) {
@@ -1468,16 +1304,16 @@
 
     const company = window.globalSettings?.company || {};
     const bank = window.globalSettings?.bank || {};
-    const compName = company.name || "AARYAN AQUA NEEDS";
-    const compTagline = company.tagline || "QUALITY PRODUCTS FOR BETTER AQUACULTURE";
-    const compAddr = company.address || "Door No: 10-13-94/42A REVENUE WARD 7, AP HOUSING BOARD COLONY, REPALLE";
-    const compPhone = company.phone || "7386262139 | 7403727272";
-    const compEmail = company.email || "aaryanaquaneeds@gmail.com";
-    const bankName = bank.name || "State Bank of India";
-    const bankAcc = bank.accountNo || "45413424177";
-    const bankIfsc = bank.ifsc || "SBIN0000911";
-    const bankBranch = bank.branch || "Repalle";
-    const upiId = (window.globalSettings?.upiId || bank.upi || "7386262139@upi").trim();
+    const compName = safeEscape(company.name || "AARYAN AQUA NEEDS");
+    const compTagline = safeEscape(company.tagline || "QUALITY PRODUCTS FOR BETTER AQUACULTURE");
+    const compAddr = safeEscape(company.address || "Door No: 10-13-94/42A REVENUE WARD 7, AP HOUSING BOARD COLONY, REPALLE");
+    const compPhone = safeEscape(company.phones || company.phone || "7386262139 | 7403727272");
+    const compEmail = safeEscape(company.email || "aaryanaquaneeds@gmail.com");
+    const bankName = safeEscape(bank.name || "State Bank of India");
+    const bankAcc = safeEscape(bank.accountNo || "45413424177");
+    const bankIfsc = safeEscape(bank.ifsc || "SBIN0000911");
+    const bankBranch = safeEscape(bank.branch || "Repalle");
+    const upiId = safeEscape(getStoreUpiId());
     const todayStr = new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
 
     let printContainer = document.getElementById("customer-statement-print-container");
@@ -1488,8 +1324,8 @@
     }
 
     const invRows = (s.invoices || []).map((inv, idx) => {
-      const invDate = inv.invoiceDate || inv.date || "-";
-      const invNo = inv.invoiceNo || "-";
+      const invDate = safeEscape(inv.invoiceDate || inv.date || "-");
+      const invNo = safeEscape(inv.invoiceNo || "-");
       const total = Number(inv.total || 0);
       const paid = Number(inv.paidAmount || 0);
       const bal = Number(inv.balanceDue || 0);
@@ -1509,13 +1345,18 @@
       return `
         <tr>
           <td style="padding: 6px 10px; border: 1px solid #cbd5e1; text-align: center;">${idx + 1}</td>
-          <td style="padding: 6px 10px; border: 1px solid #cbd5e1;">${formatDateTime(p.date || p.timestamp)}</td>
-          <td style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: 600;">#${p.invoiceNo || "-"}</td>
-          <td style="padding: 6px 10px; border: 1px solid #cbd5e1; text-transform: uppercase;">${p.mode || "CASH"}</td>
+          <td style="padding: 6px 10px; border: 1px solid #cbd5e1;">${safeEscape(formatDateTime(p.date || p.timestamp))}</td>
+          <td style="padding: 6px 10px; border: 1px solid #cbd5e1; font-weight: 600;">#${safeEscape(p.invoiceNo || "-")}</td>
+          <td style="padding: 6px 10px; border: 1px solid #cbd5e1; text-transform: uppercase;">${safeEscape(p.mode || "CASH")}</td>
           <td style="padding: 6px 10px; border: 1px solid #cbd5e1; text-align: right; font-weight: 700; color: #16a34a;">₹ ${formatMoney(p.amount)}</td>
         </tr>
       `;
     }).join("");
+
+    const safeCustName = safeEscape(s.name);
+    const safeCustPhone = safeEscape(s.phone || "—");
+    const safeCustAddr = safeEscape(s.address || "—");
+    const safeCustGstin = safeEscape(s.gstin || "");
 
     printContainer.innerHTML = `
       <style>
@@ -1556,10 +1397,10 @@
         <div style="display: flex; justify-content: space-between; gap: 16px; margin-bottom: 20px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 10px; padding: 14px 18px;">
           <div>
             <div style="font-size: 11px; font-weight: 700; color: #64748b; text-transform: uppercase;">Statement For</div>
-            <div style="font-size: 18px; font-weight: 800; color: #0f172a; margin-top: 2px;">${s.name}</div>
-            <div style="font-size: 12px; color: #475569; margin-top: 3px;">📞 ${s.phone || "—"}</div>
-            <div style="font-size: 12px; color: #475569;">📍 ${s.address || "—"}</div>
-            ${s.gstin ? `<div style="font-size: 12px; color: #475569;">GSTIN: <strong>${s.gstin}</strong></div>` : ''}
+            <div style="font-size: 18px; font-weight: 800; color: #0f172a; margin-top: 2px;">${safeCustName}</div>
+            <div style="font-size: 12px; color: #475569; margin-top: 3px;">📞 ${safeCustPhone}</div>
+            <div style="font-size: 12px; color: #475569;">📍 ${safeCustAddr}</div>
+            ${safeCustGstin ? `<div style="font-size: 12px; color: #475569;">GSTIN: <strong>${safeCustGstin}</strong></div>` : ''}
           </div>
           <div style="display: flex; gap: 16px; text-align: right;">
             <div>
@@ -2209,25 +2050,28 @@
     tbody.innerHTML = list
       .map((c) => {
         const hasDue = c.totalBalance > 0.01;
-        const safeName = c.name.replace(/'/g, "\\'");
-        const cleanPhone = c.phone ? c.phone.replace(/[^0-9]/g, "") : "";
+        const waPhone = normalizeWaPhone(c.phone);
+        const storeUpi = getStoreUpiId();
         const encName = encodeURIComponent(c.name || "");
+        const escName = safeEscape(c.name || "");
+        const escPhone = safeEscape(c.phone || "");
+        const escInitial = safeEscape((c.name || "?").charAt(0).toUpperCase());
 
         return `
         <tr style="border-bottom: 1px solid #f1f5f9; transition: background 0.15s ease;" onmouseover="this.style.background='#f8fafc'" onmouseout="this.style.background=''">
-          <td style="padding: 12px; font-weight: 700; color: #0f172a; cursor: pointer;" onclick="window.openCustomerDetailsModal(decodeURIComponent('${encName}'))" title="Click to view complete purchase and payment history for ${c.name}">
+          <td style="padding: 12px; font-weight: 700; color: #0f172a; cursor: pointer;" onclick="window.openCustomerDetailsModal(decodeURIComponent('${encName}'))" title="Click to view complete purchase and payment history for ${escName}">
             <div style="display: flex; align-items: center; gap: 10px;">
               <div style="width: 32px; height: 32px; border-radius: 8px; background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%); color: #0284c7; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 800; flex-shrink: 0;">
-                ${c.name.charAt(0).toUpperCase()}
+                ${escInitial}
               </div>
               <div>
-                <span style="color: #0284c7; text-decoration: underline; text-underline-offset: 2px;">${safeEscape(c.name)}</span>
+                <span style="color: #0284c7; text-decoration: underline; text-underline-offset: 2px;">${escName}</span>
                 ${c.address ? `<div style="font-size: 11px; color: #94a3b8; font-weight: 400;">${safeEscape(c.address)}</div>` : ''}
               </div>
             </div>
           </td>
           <td style="padding: 12px; font-size: 12.5px; color: #475569;">
-            ${c.phone ? `<i class="fa-brands fa-whatsapp text-emerald" style="font-size: 13px;"></i> ${c.phone}` : '<span class="text-muted">—</span>'}
+            ${c.phone ? `<i class="fa-brands fa-whatsapp text-emerald" style="font-size: 13px;"></i> ${escPhone}` : '<span class="text-muted">—</span>'}
           </td>
           <td style="padding: 12px; text-align: center; font-weight: 800; color: #0284c7; cursor: pointer;" onclick="window.openCustomerDetailsModal(decodeURIComponent('${encName}'))" title="View bills">
             <span style="background: #f1f5f9; padding: 3px 8px; border-radius: 6px;">${c.invoiceCount}</span>
@@ -2251,18 +2095,18 @@
                   <i class="fa-solid fa-plus"></i> Settle
                 </button>
               ` : ''}
-              ${cleanPhone ? `
-                <a href="https://wa.me/91${cleanPhone}?text=${encodeURIComponent(
+              ${waPhone ? `
+                <a href="https://wa.me/${waPhone}?text=${encodeURIComponent(
   `🙏 *Greetings from Aaryan Aqua Needs!* 🌊\n\n` +
   `Dear *${c.name}*,\n` +
   `Your current billing summary with us:\n` +
   `💰 Total Billed: ₹ ${formatMoney(c.totalBilled)}\n` +
   `💵 Total Paid: ₹ ${formatMoney(c.totalPaid)}\n` +
   `${c.totalBalance > 0.01 
-    ? `🔴 *Outstanding Balance Due: ₹ ${formatMoney(c.totalBalance)}*\n\n⚡ *Pay Instantly via UPI:*\nupi://pay?pa=7386262139@upi&pn=AaryanAquaNeeds&am=${c.totalBalance.toFixed(2)}&cu=INR&tn=Balance\n🏦 UPI ID: 7386262139@upi\n` 
+    ? `🔴 *Outstanding Balance Due: ₹ ${formatMoney(c.totalBalance)}*\n\n⚡ *Pay Instantly via UPI:*\nupi://pay?pa=${storeUpi}&pn=AaryanAquaNeeds&am=${c.totalBalance.toFixed(2)}&cu=INR&tn=Balance\n🏦 UPI ID: ${storeUpi}\n` 
     : `✅ *Account Status: Fully Settled & Cleared*\n`}\n` +
   `Thank you for your valued business! 🙏✨`
-)}" target="_blank" title="Send WhatsApp Bill &amp; Payment Link" style="width: 28px; height: 28px; border-radius: 6px; background: #16a34a; color: white; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; text-decoration: none;">
+)}" target="_blank" rel="noopener noreferrer" title="Send WhatsApp Bill &amp; Payment Link" style="width: 28px; height: 28px; border-radius: 6px; background: #16a34a; color: white; display: inline-flex; align-items: center; justify-content: center; font-size: 13px; text-decoration: none;">
                   <i class="fa-brands fa-whatsapp"></i>
                 </a>
               ` : ''}
@@ -2295,9 +2139,12 @@
     grid.innerHTML = list
       .map((c) => {
         const hasDue = c.totalBalance > 0.01;
-        const safeName = c.name.replace(/'/g, "\\'");
-        const cleanPhone = c.phone ? c.phone.replace(/[^0-9]/g, "") : "";
+        const waPhone = normalizeWaPhone(c.phone);
+        const storeUpi = getStoreUpiId();
         const encName = encodeURIComponent(c.name || "");
+        const escName = safeEscape(c.name || "");
+        const escPhone = safeEscape(c.phone || "");
+        const escInitial = safeEscape((c.name || "?").charAt(0).toUpperCase());
 
         return `
         <div class="customer-card-box" onclick="window.openCustomerDetailsModal(decodeURIComponent('${encName}'))" style="background: #ffffff; border: 1.5px solid #e2e8f0; border-radius: 12px; padding: 16px; cursor: pointer; transition: all 0.2s ease; box-shadow: 0 2px 6px rgba(0,0,0,0.03); display: flex; flex-direction: column; justify-content: space-between;" onmouseover="this.style.borderColor='#0ea5e9'; this.style.transform='translateY(-2px)'; this.style.boxShadow='0 8px 18px rgba(14, 165, 233, 0.12)';" onmouseout="this.style.borderColor='#e2e8f0'; this.style.transform='none'; this.style.boxShadow='0 2px 6px rgba(0,0,0,0.03)';">
@@ -2306,12 +2153,12 @@
             <!-- Top Card Header: Avatar & Customer Name -->
             <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px;">
               <div style="width: 44px; height: 44px; border-radius: 10px; background: linear-gradient(135deg, #e0f2fe 0%, #bae6fd 100%); color: #0284c7; display: flex; align-items: center; justify-content: center; font-size: 18px; font-weight: 800; flex-shrink: 0;">
-                ${c.name.charAt(0).toUpperCase()}
+                ${escInitial}
               </div>
               <div style="overflow: hidden;">
-                <div style="font-size: 15px; font-weight: 800; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${c.name}">${c.name}</div>
+                <div style="font-size: 15px; font-weight: 800; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${escName}">${escName}</div>
                 <div style="font-size: 12px; color: #64748b; margin-top: 2px;">
-                  ${c.phone ? `<i class="fa-solid fa-phone" style="font-size: 11px; color: #10b981;"></i> ${c.phone}` : 'No phone registered'}
+                  ${c.phone ? `<i class="fa-solid fa-phone" style="font-size: 11px; color: #10b981;"></i> ${escPhone}` : 'No phone registered'}
                 </div>
               </div>
             </div>
@@ -2350,18 +2197,18 @@
                   + Installment
                 </button>
               ` : ''}
-              ${cleanPhone ? `
-                <a href="https://wa.me/91${cleanPhone}?text=${encodeURIComponent(
+              ${waPhone ? `
+                <a href="https://wa.me/${waPhone}?text=${encodeURIComponent(
     `🙏 *Greetings from Aaryan Aqua Needs!* 🌊\n\n` +
     `Dear *${c.name}*,\n` +
     `Your current billing summary with us:\n` +
     `💰 Total Billed: ₹ ${formatMoney(c.totalBilled)}\n` +
     `💵 Total Paid: ₹ ${formatMoney(c.totalPaid)}\n` +
     `${c.totalBalance > 0.01 
-      ? `🔴 *Outstanding Balance Due: ₹ ${formatMoney(c.totalBalance)}*\n\n⚡ *Pay Instantly via UPI:*\nupi://pay?pa=7386262139@upi&pn=AaryanAquaNeeds&am=${c.totalBalance.toFixed(2)}&cu=INR&tn=Balance\n🏦 UPI ID: 7386262139@upi\n` 
+      ? `🔴 *Outstanding Balance Due: ₹ ${formatMoney(c.totalBalance)}*\n\n⚡ *Pay Instantly via UPI:*\nupi://pay?pa=${storeUpi}&pn=AaryanAquaNeeds&am=${c.totalBalance.toFixed(2)}&cu=INR&tn=Balance\n🏦 UPI ID: ${storeUpi}\n` 
       : `✅ *Account Status: Fully Settled & Cleared*\n`}\n` +
     `Thank you for your valued business! 🙏✨`
-  )}" target="_blank" title="Send WhatsApp Bill &amp; Payment Link" style="color: #16a34a; font-size: 16px; padding: 3px 6px; text-decoration: none; display: inline-flex; align-items: center;">
+  )}" target="_blank" rel="noopener noreferrer" title="Send WhatsApp Bill &amp; Payment Link" style="color: #16a34a; font-size: 16px; padding: 3px 6px; text-decoration: none; display: inline-flex; align-items: center;">
                   <i class="fa-brands fa-whatsapp"></i>
                 </a>
               ` : ''}
@@ -2471,9 +2318,10 @@
 
     const prioritized = list.slice().sort((a, b) => b.totalBalance - a.totalBalance);
     const target = prioritized[0];
-    const cleanPhone = target.phone.replace(/[^0-9]/g, "");
+    const waPhone = normalizeWaPhone(target.phone);
+    if (!waPhone) return;
 
-    const realUpi = (window.globalSettings?.upiId || window.globalSettings?.bank?.upi || "7386262139@upi").trim();
+    const realUpi = getStoreUpiId();
     const upiLink = `upi://pay?pa=${realUpi}&pn=AaryanAquaNeeds&am=${target.totalBalance.toFixed(2)}&cu=INR&tn=BalanceSettlement`;
 
     const msg = `🙏 *Greetings from Aaryan Aqua Needs!* 🌊\n` +
@@ -2490,7 +2338,7 @@
       `Kindly settle the balance at your earliest convenience.\n` +
       `Thank you for your valued business! 🙏✨`;
 
-    window.open(`https://wa.me/91${cleanPhone}?text=${encodeURIComponent(msg)}`, "_blank");
+    window.open(`https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`, "_blank");
     if (typeof showFloatingToast === 'function') {
       showFloatingToast(`📱 Opened WhatsApp statement for ${target.name} (Due: ₹${formatMoney(target.totalBalance)})`, "info", 4500);
     }

@@ -22,8 +22,8 @@ if %ERRORLEVEL% equ 0 (
     echo ========================================================
     echo   [SUCCESS] Windows Desktop App built successfully!
     echo   Check the 'dist' folder for your executables:
-    echo     - Setup Installer: dist\Aaryan Aqua Needs Setup 5.3.0.exe
-    echo     - Portable App:   dist\Aaryan Aqua Needs Portable 5.3.0.exe
+    echo     - Setup Installer: dist\Aaryan Aqua Needs Setup 5.4.0.exe
+    echo     - Portable App:   dist\Aaryan Aqua Needs Portable 5.4.0.exe
     echo ========================================================
     echo.
     explorer dist

@@ -65,6 +65,43 @@ function allowOtpRequest(email) {
   return true;
 }
 
+function allowOtpVerifyAttempt(email) {
+  var cache = CacheService.getScriptCache();
+  var key = "otp_verify_fails_" + Utilities.base64EncodeWebSafe(email).slice(0, 80);
+  var count = parseInt(cache.get(key) || "0", 10);
+  return count < 5;
+}
+
+function recordOtpVerifyFailure(email) {
+  var cache = CacheService.getScriptCache();
+  var key = "otp_verify_fails_" + Utilities.base64EncodeWebSafe(email).slice(0, 80);
+  var count = parseInt(cache.get(key) || "0", 10) + 1;
+  cache.put(key, String(count), 15 * 60);
+  if (count >= 5) {
+    try {
+      PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_" + email);
+      PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_EXP_" + email);
+    } catch (_) {}
+  }
+}
+
+function clearOtpVerifyFailures(email) {
+  try {
+    var cache = CacheService.getScriptCache();
+    cache.remove("otp_verify_fails_" + Utilities.base64EncodeWebSafe(email).slice(0, 80));
+  } catch (_) {}
+}
+
+function escapeHtmlGs(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
 function constantTimeEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   if (a.length !== b.length) return false;
@@ -260,7 +297,7 @@ function validateAndComputeInvoice(invoiceData, existingInvoices) {
   }
 
   var paidAmount = roundToTwo(inputPaid);
-  if (paymentStatus === "Paid") {
+  if (paymentStatus.toLowerCase() === "paid") {
     paidAmount = grandTotal;
   }
   var balanceDue = roundToTwo(Math.max(0, grandTotal - paidAmount));
@@ -665,10 +702,11 @@ function writeInvoiceToSheet(inv, ss) {
     else if (h === "date") rowData[i] = invDate;
     else if (h.indexOf("customer") !== -1) rowData[i] = custName;
     else if (h.indexOf("items") !== -1) rowData[i] = itemsCount;
-    else if (h.indexOf("taxable") !== -1) rowData[i] = total;
+    else if (h.indexOf("taxable") !== -1) rowData[i] = Number(inv.taxableSubtotal !== undefined ? inv.taxableSubtotal : (d.taxableSubtotal !== undefined ? d.taxableSubtotal : total));
     else if (h === "total" || h === "total (₹)") rowData[i] = total;
-    else if (h.indexOf("cgst") !== -1) rowData[i] = 0;
-    else if (h.indexOf("sgst") !== -1) rowData[i] = 0;
+    else if (h.indexOf("cgst") !== -1) rowData[i] = Number(inv.cgst !== undefined ? inv.cgst : (d.cgst || 0));
+    else if (h.indexOf("sgst") !== -1) rowData[i] = Number(inv.sgst !== undefined ? inv.sgst : (d.sgst || 0));
+    else if (h.indexOf("igst") !== -1) rowData[i] = Number(inv.igst !== undefined ? inv.igst : (d.igst || 0));
     else if (h.indexOf("grand total") !== -1) rowData[i] = total;
     else if (h.indexOf("paid") !== -1) rowData[i] = paidAmt;
     else if (h.indexOf("balance") !== -1) rowData[i] = balDue;
@@ -730,8 +768,8 @@ function deleteInvoiceFromSheet(delId, ss) {
 
     var match = false;
     if (cellVal === targetStr || cleanCell === cleanTarget) match = true;
-    if (!isNaN(numTarget) && !isNaN(numCell) && numTarget === numCell) match = true;
-    if (cellVal === "inv_" + cleanTarget || cellVal === "inv_" + numTarget) match = true;
+    if (/^\d+$/.test(cleanTarget) && /^\d+$/.test(cleanCell) && !isNaN(numTarget) && !isNaN(numCell) && numTarget === numCell) match = true;
+    if (cellVal === "inv_" + cleanTarget || (/^\d+$/.test(cleanTarget) && cellVal === "inv_" + numTarget)) match = true;
 
     // Check raw JSON payload in column 15
     if (!match && rawJson) {
@@ -1154,7 +1192,7 @@ function processDeleteRecord(type, id, user, ss) {
         if (!isNaN(idNum)) deleteInvoiceFromSheet(String(idNum), ss);
       }
 
-      try { CacheService.getScriptCache().remove("cache_sync_bundle"); } catch (e) {}
+      try { clearDatabaseCache(); } catch (e) {}
 
       appendAuditLog("DELETE_INVOICE", user || "Admin", id, "SUCCESS", "Invoice deleted and inventory stock restored", ss);
       return { ok: true, deletedId: id, type: "invoice" };
@@ -1163,7 +1201,7 @@ function processDeleteRecord(type, id, user, ss) {
       var inventoryProduct = readInventoryFromSheet(ss);
       var filtered = inventoryProduct.filter(function(p) { return p.id !== id; });
       writeInventoryToSheet(filtered, ss);
-      try { CacheService.getScriptCache().remove("cache_sync_bundle"); } catch (e) {}
+      try { clearDatabaseCache(); } catch (e) {}
       appendAuditLog("DELETE_PRODUCT", user || "Admin", id, "SUCCESS", "Product removed from inventory", ss);
       return { ok: true, deletedId: id, type: "product" };
 
@@ -1171,7 +1209,7 @@ function processDeleteRecord(type, id, user, ss) {
       var customers = readCustomersFromSheet(ss);
       var filteredC = customers.filter(function(c) { return c && c.id !== id && c.name !== id; });
       writeCustomersToSheet(filteredC, ss);
-      try { CacheService.getScriptCache().remove("cache_sync_bundle"); } catch (e) {}
+      try { clearDatabaseCache(); } catch (e) {}
       appendAuditLog("DELETE_CUSTOMER", user || "Admin", id, "SUCCESS", "Customer removed from parties database", ss);
       return { ok: true, deletedId: id, type: "party" };
     }
@@ -1323,7 +1361,7 @@ function handleApiGet(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    var settingsData = readSettingsFromSheet(ssMaster || ss);
+    var settingsData = readSettingsFromSheet(ssMaster);
     var fullBundle = {
       ok: true,
       hash: serverHash,
@@ -1367,7 +1405,28 @@ function handleApiGet(e) {
       }
     }
     if (found) {
-      return ContentService.createTextOutput(JSON.stringify({ ok: true, found: true, invoice: found })).setMimeType(ContentService.MimeType.JSON);
+      var isAuthVerify = authenticateRequest(e, null).ok;
+      var payloadInvoice = isAuthVerify ? found : {
+        id: found.id,
+        invoiceNo: found.invoiceNo,
+        invoiceDate: found.invoiceDate || found.date || "",
+        customerName: found.customerName || "",
+        itemsCount: found.itemsCount || (found.items ? found.items.length : 0),
+        total: found.total || 0,
+        paymentStatus: found.paymentStatus || (found.details && found.details.paymentStatus) || "",
+        status: found.status || (found.details && found.details.status) || "",
+        qrToken: found.qrToken || (found.details && found.details.qrToken) || "",
+        verified: true,
+        details: {
+          invoiceNo: found.invoiceNo,
+          invoiceDate: found.invoiceDate || found.date || "",
+          total: found.total || 0,
+          paymentStatus: found.paymentStatus || (found.details && found.details.paymentStatus) || "",
+          status: found.status || (found.details && found.details.status) || "",
+          buyer: { name: found.customerName || (found.details && found.details.buyer && found.details.buyer.name) || "" }
+        }
+      };
+      return ContentService.createTextOutput(JSON.stringify({ ok: true, found: true, invoice: payloadInvoice })).setMimeType(ContentService.MimeType.JSON);
     } else {
       return ContentService.createTextOutput(JSON.stringify({ ok: true, found: false, error: "Invoice record not found in master database" })).setMimeType(ContentService.MimeType.JSON);
     }
@@ -1426,7 +1485,7 @@ function handleApiPost(e) {
                     "  <h2 style='color: #0284c7; margin: 0;'>Aaryan Aqua Needs</h2>" +
                     "  <p style='color: #64748b; font-size: 13px; margin: 4px 0 0 0;'>GST Billing & Aquaculture Management</p>" +
                     "</div>" +
-                    "<p>Hello Jagan,</p>" +
+                    "<p>Hello,</p>" +
                     "<p>You requested direct mail access. Click the button below to <strong>instantly open and unlock</strong> the billing system without entering a password:</p>" +
                     "<div style='text-align: center; margin: 24px 0;'>" +
                     "  <a href='" + directLoginLink + "' style='background: #0284c7; color: #ffffff; padding: 14px 28px; text-decoration: none; font-size: 15px; font-weight: bold; border-radius: 8px; display: inline-block; box-shadow: 0 4px 12px rgba(2,132,199,0.3);'>🔓 Open Billing System Directly</a>" +
@@ -1456,10 +1515,14 @@ function handleApiPost(e) {
           error: "This email is not authorized to access the billing system."
         })).setMimeType(ContentService.MimeType.JSON);
       }
+      if (!allowOtpVerifyAttempt(targetEmailVerify)) {
+        return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Too many failed verification attempts. Request a new code in 15 minutes." })).setMimeType(ContentService.MimeType.JSON);
+      }
       var storedOtp = PropertiesService.getScriptProperties().getProperty("AUTH_OTP_" + targetEmailVerify);
       var expStr = PropertiesService.getScriptProperties().getProperty("AUTH_OTP_EXP_" + targetEmailVerify);
       var expTime = expStr ? parseInt(expStr, 10) : 0;
-      if (storedOtp && enteredCode === storedOtp && Date.now() < expTime) {
+      if (storedOtp && constantTimeEquals(enteredCode, storedOtp) && Date.now() < expTime) {
+        clearOtpVerifyFailures(targetEmailVerify);
         try {
           PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_" + targetEmailVerify);
           PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_EXP_" + targetEmailVerify);
@@ -1470,6 +1533,7 @@ function handleApiPost(e) {
         } catch (_) {}
         return ContentService.createTextOutput(JSON.stringify({ ok: true, verified: true, role: verifiedUser.role, email: verifiedUser.email })).setMimeType(ContentService.MimeType.JSON);
       } else {
+        recordOtpVerifyFailure(targetEmailVerify);
         return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Invalid or expired security code." })).setMimeType(ContentService.MimeType.JSON);
       }
     }
@@ -1479,16 +1543,6 @@ function handleApiPost(e) {
       return handleClientInquirySubmission(data);
     }
 
-    // 1.7 Store Database Backup to Email
-    if (action === "email_backup") {
-      return handleEmailBackupRequest(data);
-    }
-
-    // 1.8 Automated Backup Schedule Setup
-    if (action === "setup_backup_schedule") {
-      return handleSetupBackupSchedule(data);
-    }
-
     // 2. Authentication Enforcement
     var auth = authenticateRequest(e, data);
     if (!auth.ok) {
@@ -1496,6 +1550,17 @@ function handleApiPost(e) {
     }
 
     var user = auth.user;
+
+    // 2.1 Store Database Backup to Email (authenticated)
+    if (action === "email_backup") {
+      return handleEmailBackupRequest(data);
+    }
+
+    // 2.2 Automated Backup Schedule Setup (authenticated)
+    if (action === "setup_backup_schedule") {
+      return handleSetupBackupSchedule(data);
+    }
+
     var ss = getMasterSpreadsheet();
 
     // 3. Dispatch to Specialized Service Handlers
@@ -1630,7 +1695,7 @@ function handleApiPost(e) {
           }
         }
       }
-      appendAuditLog("UPLOAD_PDF", user, uploadRes.invoiceNo || "—", uploadRes.ok ? "SUCCESS" : "FAILED", uploadRes.safeFilename || "Invoice PDF", ss);
+      appendAuditLog("UPLOAD_PDF", user, uploadRes.invoiceNo || "—", uploadRes.ok ? "SUCCESS" : "FAILED", uploadRes.filename || "Invoice PDF", ss);
       return ContentService.createTextOutput(JSON.stringify(uploadRes)).setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -1777,9 +1842,6 @@ function handleClientInquirySubmission(data) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
-    // Mark the irreversible cryptographic hash key (contains 0 personal data)
-    scriptProps.setProperty(propKey, "1");
-
     // 3. Privacy Compliance: Remove any legacy 'Client Inquiries' sheet if it exists
     try {
       var ss = getMasterSpreadsheet();
@@ -1793,6 +1855,13 @@ function handleClientInquirySubmission(data) {
     } catch (_) {}
 
     var nowTimestamp = Utilities.formatDate(new Date(), Session.getScriptTimeZone() || "Asia/Kolkata", "dd-MMM-yyyy hh:mm:ss a");
+    var escName = escapeHtmlGs(rawName);
+    var escEmail = escapeHtmlGs(rawEmail);
+    var escBusiness = escapeHtmlGs(rawBusiness || "Individual");
+    var escService = escapeHtmlGs(rawService);
+    var escIndustry = escapeHtmlGs(rawIndustry);
+    var escTimeline = escapeHtmlGs(rawTimeline);
+    var escRequirements = escapeHtmlGs(rawRequirements);
 
     // 4. Direct Email Notification to Developer Inbox (kandukurijagan99@gmail.com & script owner)
     var devEmailList = ["kandukurijagan99@gmail.com"];
@@ -1845,25 +1914,25 @@ function handleClientInquirySubmission(data) {
 
           "<div style='padding: 24px 28px;'>" +
             "<table style='width: 100%; border-collapse: collapse; margin-bottom: 20px; font-size: 14px;'>" +
-              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; width: 140px; font-weight: 600;'>Client Name:</td><td style='padding: 10px 0; color: #f8fafc; font-weight: 700; font-size: 16px;'>" + rawName + "</td></tr>" +
-              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Email Address:</td><td style='padding: 10px 0; color: #38bdf8;'><a href='mailto:" + rawEmail + "' style='color: #38bdf8; text-decoration: none;'>" + rawEmail + "</a></td></tr>" +
-              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>WhatsApp / Phone:</td><td style='padding: 10px 0; color: #22c55e; font-weight: 700;'>+91 " + tenDigitPhone + "</td></tr>" +
-              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Business / Farm:</td><td style='padding: 10px 0; color: #f8fafc;'>" + (rawBusiness || "Individual") + "</td></tr>" +
-              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #f59e0b; font-weight: 700;'>" + rawService + "</td></tr>" +
-              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Industry:</td><td style='padding: 10px 0; color: #f8fafc;'>" + rawIndustry + "</td></tr>" +
-              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Timeline / Urgency:</td><td style='padding: 10px 0; color: #a855f7; font-weight: 600;'>" + rawTimeline + "</td></tr>" +
+              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; width: 140px; font-weight: 600;'>Client Name:</td><td style='padding: 10px 0; color: #f8fafc; font-weight: 700; font-size: 16px;'>" + escName + "</td></tr>" +
+              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Email Address:</td><td style='padding: 10px 0; color: #38bdf8;'><a href='mailto:" + escEmail + "' style='color: #38bdf8; text-decoration: none;'>" + escEmail + "</a></td></tr>" +
+              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>WhatsApp / Phone:</td><td style='padding: 10px 0; color: #22c55e; font-weight: 700;'>+91 " + escapeHtmlGs(tenDigitPhone) + "</td></tr>" +
+              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Business / Farm:</td><td style='padding: 10px 0; color: #f8fafc;'>" + escBusiness + "</td></tr>" +
+              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Service Requested:</td><td style='padding: 10px 0; color: #f59e0b; font-weight: 700;'>" + escService + "</td></tr>" +
+              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Industry:</td><td style='padding: 10px 0; color: #f8fafc;'>" + escIndustry + "</td></tr>" +
+              "<tr style='border-bottom: 1px solid #334155;'><td style='padding: 10px 0; color: #94a3b8; font-weight: 600;'>Timeline / Urgency:</td><td style='padding: 10px 0; color: #a855f7; font-weight: 600;'>" + escTimeline + "</td></tr>" +
             "</table>" +
 
             "<div style='margin-bottom: 24px;'>" +
               "<div style='color: #94a3b8; font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.5px; margin-bottom: 8px;'>Detailed Requirements / Scope:</div>" +
               "<div style='background: #0f172a; border: 1px solid #334155; border-radius: 10px; padding: 16px; color: #e2e8f0; font-size: 14px; line-height: 1.6; white-space: pre-wrap;'>" +
-                (rawRequirements ? rawRequirements : "<em>No additional details provided.</em>") +
+                (escRequirements ? escRequirements : "<em>No additional details provided.</em>") +
               "</div>" +
             "</div>" +
 
             "<div style='text-align: center; margin-top: 28px; padding-top: 20px; border-top: 1px solid #334155;'>" +
-              "<a href='" + whatsappUrl + "' target='_blank' style='display: inline-block; background: #22c55e; color: #ffffff; font-weight: 700; font-size: 15px; text-decoration: none; padding: 14px 28px; border-radius: 10px; margin-right: 12px; box-shadow: 0 4px 12px rgba(34,197,94,0.3);'>💬 Chat with " + rawName + " on WhatsApp</a>" +
-              "<a href='mailto:" + rawEmail + "?subject=" + encodeURIComponent("Regarding your inquiry: " + rawService) + "' style='display: inline-block; background: #38bdf8; color: #0f172a; font-weight: 700; font-size: 15px; text-decoration: none; padding: 14px 24px; border-radius: 10px;'>✉️ Reply via Email</a>" +
+              "<a href='" + whatsappUrl + "' target='_blank' style='display: inline-block; background: #22c55e; color: #ffffff; font-weight: 700; font-size: 15px; text-decoration: none; padding: 14px 28px; border-radius: 10px; margin-right: 12px; box-shadow: 0 4px 12px rgba(34,197,94,0.3);'>💬 Chat with " + escName + " on WhatsApp</a>" +
+              "<a href='mailto:" + escEmail + "?subject=" + encodeURIComponent("Regarding your inquiry: " + rawService) + "' style='display: inline-block; background: #38bdf8; color: #0f172a; font-weight: 700; font-size: 15px; text-decoration: none; padding: 14px 24px; border-radius: 10px;'>✉️ Reply via Email</a>" +
             "</div>" +
           "</div>" +
 
@@ -1907,6 +1976,16 @@ function handleClientInquirySubmission(data) {
       }
     }
 
+    if (!devMailSuccess) {
+      return ContentService.createTextOutput(JSON.stringify({
+        ok: false,
+        error: "Unable to dispatch inquiry email right now. Please try again shortly or message on WhatsApp directly."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // Mark the irreversible cryptographic hash key only after developer delivery succeeds (0 personal data)
+    scriptProps.setProperty(propKey, "1");
+
     // 5. Send Polite Confirmation Email to Client
     var clientEmailSubject = "Inquiry Received: Custom Software Development - Kandukuri Jagan";
     var clientEmailBody =
@@ -1918,20 +1997,20 @@ function handleClientInquirySubmission(data) {
           "</div>" +
 
           "<div style='padding: 28px;'>" +
-            "<h3 style='margin-top: 0; color: #0f172a; font-size: 18px;'>Hello " + rawName + ",</h3>" +
+            "<h3 style='margin-top: 0; color: #0f172a; font-size: 18px;'>Hello " + escName + ",</h3>" +
             "<p style='color: #475569; font-size: 14px; line-height: 1.6;'>" +
-              "Thank you for reaching out! Your project inquiry for <strong>" + rawService + "</strong> has been delivered directly to my personal inbox." +
+              "Thank you for reaching out! Your project inquiry for <strong>" + escService + "</strong> has been delivered directly to my personal inbox." +
             "</p>" +
             "<p style='color: #475569; font-size: 14px; line-height: 1.6;'>" +
-              "I am personally reviewing your requirements and will connect with you directly on WhatsApp / Phone (<strong>+91 " + tenDigitPhone + "</strong>) within <strong>24 hours</strong> to discuss your workflow, technical specifications, and timeline." +
+              "I am personally reviewing your requirements and will connect with you directly on WhatsApp / Phone (<strong>+91 " + escapeHtmlGs(tenDigitPhone) + "</strong>) within <strong>24 hours</strong> to discuss your workflow, technical specifications, and timeline." +
             "</p>" +
 
             "<div style='background: #f1f5f9; border-left: 4px solid #0284c7; border-radius: 8px; padding: 16px; margin: 20px 0; font-size: 13.5px; color: #334155;'>" +
               "<strong>Summary of your submission:</strong><br>" +
-              "• <strong>Business / Farm:</strong> " + (rawBusiness || "Individual") + "<br>" +
-              "• <strong>Service:</strong> " + rawService + "<br>" +
-              "• <strong>Timeline:</strong> " + rawTimeline + "<br>" +
-              "• <strong>Registered Email:</strong> " + rawEmail + "<br>" +
+              "• <strong>Business / Farm:</strong> " + escBusiness + "<br>" +
+              "• <strong>Service:</strong> " + escService + "<br>" +
+              "• <strong>Timeline:</strong> " + escTimeline + "<br>" +
+              "• <strong>Registered Email:</strong> " + escEmail + "<br>" +
               "• <strong>Submitted On:</strong> " + nowTimestamp +
             "</div>" +
 
@@ -2003,7 +2082,8 @@ function handleClientInquirySubmission(data) {
 function handleEmailBackupRequest(data) {
   try {
     var rawEmail = String(data.email || "").trim().toLowerCase();
-    if (!rawEmail || rawEmail.indexOf("@") === -1) {
+    var emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!rawEmail || !emailPattern.test(rawEmail)) {
       return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "A valid email address is required." })).setMimeType(ContentService.MimeType.JSON);
     }
 
@@ -2013,6 +2093,7 @@ function handleEmailBackupRequest(data) {
     var parties = backupObj.parties || [];
     var settings = backupObj.settings || {};
     var compName = (settings.company && settings.company.name) || "AARYAN AQUA NEEDS";
+    var escCompName = escapeHtmlGs(compName);
     var todayStr = Utilities.formatDate(new Date(), "Asia/Kolkata", "dd-MMM-yyyy HH:mm");
     var fileDate = Utilities.formatDate(new Date(), "Asia/Kolkata", "yyyy-MM-dd");
     var scheduleType = String(data.scheduleType || "MANUAL").toUpperCase();
@@ -2059,8 +2140,8 @@ function handleEmailBackupRequest(data) {
     var subjectPrefix = "📦 [Store Backup]";
     var scheduleLabel = "Manual Store Snapshot";
     if (scheduleType === "WEEKLY_AUTOMATED") {
-      subjectPrefix = "📅 [Weekly Auto-Backup]";
-      scheduleLabel = "Weekly Automated Cloud Vault";
+      subjectPrefix = "📅 [Weekly Auto-Backup - Saturday 6 PM]";
+      scheduleLabel = "Weekly Automated Cloud Vault (Every Saturday 6:00 PM IST)";
     } else if (scheduleType === "MONTHLY_AUTOMATED") {
       subjectPrefix = "📊 [Monthly Auto-Backup]";
       scheduleLabel = "Monthly Automated Cloud Vault";
@@ -2072,7 +2153,7 @@ function handleEmailBackupRequest(data) {
       "<div style='font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif; background: #f8fafc; padding: 32px 16px; color: #1e293b;'>" +
         "<div style='max-width: 620px; margin: 0 auto; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,0.06);'>" +
           "<div style='background: linear-gradient(135deg, #0284c7 0%, #0369a1 100%); padding: 26px 28px; text-align: center; color: #ffffff;'>" +
-            "<h2 style='margin: 0; font-size: 22px; font-weight: 800; color: #ffffff;'>" + compName + "</h2>" +
+            "<h2 style='margin: 0; font-size: 22px; font-weight: 800; color: #ffffff;'>" + escCompName + "</h2>" +
             "<p style='margin: 4px 0 0 0; color: #e0f2fe; font-size: 13.5px; font-weight: 600;'>" + scheduleLabel + "</p>" +
           "</div>" +
           "<div style='padding: 28px;'>" +
@@ -2090,8 +2171,8 @@ function handleEmailBackupRequest(data) {
             "</div>" +
             "<div style='background: #f0fdf4; border: 1.5px solid #86efac; border-radius: 8px; padding: 14px; margin: 18px 0; font-size: 13px; color: #166534;'>" +
               "<strong>📎 Attached Files in this Email:</strong><br>" +
-              "1. <strong>" + (hasExcel ? "✅ " + compName.replace(/[^a-zA-Z0-9]/g, "_") + "_Master_Database_" + fileDate + ".xlsx" : "Spreadsheet export") + "</strong>: Multi-tab Microsoft Excel file containing full products, stock levels, customers, exact invoices, and all payment dates.<br>" +
-              "2. <strong>✅ " + compName.replace(/[^a-zA-Z0-9]/g, "_") + "_Vault_Backup_" + fileDate + ".json</strong>: Direct 1-click database restore file." +
+              "1. <strong>" + (hasExcel ? "✅ " + escapeHtmlGs(compName.replace(/[^a-zA-Z0-9]/g, "_")) + "_Master_Database_" + fileDate + ".xlsx" : "Spreadsheet export") + "</strong>: Multi-tab Microsoft Excel file containing full products, stock levels, customers, exact invoices, and all payment dates.<br>" +
+              "2. <strong>✅ " + escapeHtmlGs(compName.replace(/[^a-zA-Z0-9]/g, "_")) + "_Vault_Backup_" + fileDate + ".json</strong>: Direct 1-click database restore file." +
             "</div>" +
             "<p style='color: #475569; font-size: 13px; line-height: 1.6;'>" +
               "<strong>How to restore or open:</strong><br>" +
@@ -2100,7 +2181,7 @@ function handleEmailBackupRequest(data) {
             "</p>" +
             "<p style='color: #64748b; font-size: 12px; margin-top: 24px; border-top: 1px solid #f1f5f9; padding-top: 16px; text-align: center;'>" +
               "Aaryan Aqua Needs • High-Speed GST Cloud Billing Hub<br>" +
-              "Automated Weekly &amp; Monthly Cloud Backup Service" +
+              "Automated Saturday 6:00 PM IST Cloud Backup Service" +
             "</p>" +
           "</div>" +
         "</div>" +
@@ -2158,12 +2239,19 @@ function handleEmailBackupRequest(data) {
 // ============================================================================
 function handleSetupBackupSchedule(data) {
   try {
-    var freq = String(data.frequency || "both").toLowerCase().trim();
+    var freq = String(data.frequency || "weekly").toLowerCase().trim();
+    var targetEmail = String(data.email || "").trim().toLowerCase();
+    var emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (targetEmail && emailPattern.test(targetEmail)) {
+      PropertiesService.getScriptProperties().setProperty("BACKUP_TARGET_EMAIL", targetEmail);
+    }
     setupAutomaticBackupTriggers(freq);
     return ContentService.createTextOutput(JSON.stringify({
       ok: true,
       frequency: freq,
-      message: "Automated backup schedule triggers configured successfully (" + freq + ")."
+      timezone: "Asia/Kolkata",
+      schedule: freq === "manual" ? "Manual only" : "Every Saturday at 6:00 PM IST",
+      message: "Automated backup schedule configured successfully (" + freq + " - Saturday 6:00 PM IST)."
     })).setMimeType(ContentService.MimeType.JSON);
   } catch (err) {
     Logger.log("handleSetupBackupSchedule error: " + err.message);
@@ -2174,7 +2262,16 @@ function handleSetupBackupSchedule(data) {
   }
 }
 
+/**
+ * Run once directly in Apps Script Editor to install the default Saturday 6:00 PM IST backup trigger.
+ */
+function installDefaultSaturdayBackupTrigger() {
+  setupAutomaticBackupTriggers("weekly");
+  Logger.log("Installed default weekly backup trigger: Every Saturday at 6:00 PM IST.");
+}
+
 function setupAutomaticBackupTriggers(frequency) {
+  var freq = String(frequency || "weekly").toLowerCase().trim();
   try {
     var triggers = ScriptApp.getProjectTriggers();
     for (var i = 0; i < triggers.length; i++) {
@@ -2184,24 +2281,209 @@ function setupAutomaticBackupTriggers(frequency) {
       }
     }
 
-    if (frequency === "weekly" || frequency === "both") {
+    if (freq === "weekly" || freq === "both") {
       ScriptApp.newTrigger("triggerWeeklyStoreBackup")
         .timeBased()
-        .onWeekDay(ScriptApp.WeekDay.SUNDAY)
-        .atHour(20)
+        .onWeekDay(ScriptApp.WeekDay.SATURDAY)
+        .atHour(18)
+        .nearMinute(0)
+        .inTimezone("Asia/Kolkata")
         .create();
     }
 
-    if (frequency === "monthly" || frequency === "both") {
+    if (freq === "monthly" || freq === "both") {
       ScriptApp.newTrigger("triggerMonthlyStoreBackup")
         .timeBased()
         .onMonthDay(1)
-        .atHour(21)
+        .atHour(18)
+        .nearMinute(0)
+        .inTimezone("Asia/Kolkata")
         .create();
     }
   } catch (e) {
     Logger.log("setupAutomaticBackupTriggers note: " + e.message);
+    throw e;
   }
+}
+
+function fetchSupabaseBackupSnapshot() {
+  var props = PropertiesService.getScriptProperties();
+  var sbUrl = String(props.getProperty("SUPABASE_URL") || "").trim().replace(/\/+$/, "");
+  var sbSecret = String(props.getProperty("SUPABASE_SECRET_KEY") || props.getProperty("SUPABASE_SERVICE_ROLE_KEY") || "").trim();
+  var sbPub = String(props.getProperty("SUPABASE_PUBLISHABLE_KEY") || "").trim();
+  var backupAuthEmail = String(props.getProperty("SUPABASE_BACKUP_EMAIL") || "").trim().toLowerCase();
+  var backupAuthPass = String(props.getProperty("SUPABASE_BACKUP_PASSWORD") || "").trim();
+  if (!sbUrl || (!sbSecret && !(sbPub && backupAuthEmail && backupAuthPass))) return null;
+
+  var headers = { "Accept": "application/json" };
+  if (sbPub && backupAuthEmail && backupAuthPass) {
+    // Preferred for Apps Script (avoids Supabase's Mozilla/5.0 block on sb_secret_* keys & works past 2027)
+    var tokenRes = UrlFetchApp.fetch(sbUrl + "/auth/v1/token?grant_type=password", {
+      method: "post",
+      contentType: "application/json",
+      headers: { "apikey": sbPub },
+      payload: JSON.stringify({ email: backupAuthEmail, password: backupAuthPass }),
+      muteHttpExceptions: true
+    });
+    if (tokenRes.getResponseCode() < 200 || tokenRes.getResponseCode() >= 300) {
+      throw new Error("Supabase backup auth failed: HTTP " + tokenRes.getResponseCode() + " - " + tokenRes.getContentText().slice(0, 200));
+    }
+    var tokenJson = JSON.parse(tokenRes.getContentText() || "{}");
+    if (!tokenJson.access_token) throw new Error("Supabase backup auth returned no access_token");
+    headers["apikey"] = sbPub;
+    headers["Authorization"] = "Bearer " + tokenJson.access_token;
+  } else if (sbSecret.indexOf("eyJ") === 0) {
+    // Legacy JWT service_role key
+    headers["apikey"] = sbSecret;
+    headers["Authorization"] = "Bearer " + sbSecret;
+  } else {
+    // New sb_secret_* key (must be sent in apikey header only; note Apps Script's Mozilla/5.0 UA may trigger HTTP 403)
+    headers["apikey"] = sbSecret;
+  }
+
+  function fetchTable(path) {
+    var res = UrlFetchApp.fetch(sbUrl + "/rest/v1/" + path, {
+      method: "get",
+      headers: headers,
+      muteHttpExceptions: true
+    });
+    if (res.getResponseCode() < 200 || res.getResponseCode() >= 300) {
+      throw new Error("Supabase fetch failed (" + path + "): HTTP " + res.getResponseCode() + " - " + res.getContentText().slice(0, 200));
+    }
+    return JSON.parse(res.getContentText() || "[]");
+  }
+
+  var invRows = fetchTable("invoices?select=*&is_deleted=eq.false&order=created_at.desc");
+  var prodRows = fetchTable("products?select=*&is_deleted=eq.false&order=description.asc");
+  var custRows = fetchTable("customers?select=*&is_deleted=eq.false&order=name.asc");
+  var setRows = fetchTable("settings?select=*");
+
+  var settingsObj = {};
+  var partiesFromSettings = null;
+  for (var s = 0; s < setRows.length; s++) {
+    if (setRows[s].key === "global_settings" && setRows[s].value) settingsObj = setRows[s].value;
+    if (setRows[s].key === "parties_list" && Array.isArray(setRows[s].value)) partiesFromSettings = setRows[s].value;
+  }
+
+  var invoices = invRows.map(function(r) {
+    var raw = r.raw_data || {};
+    return Object.assign({}, raw, {
+      id: r.id,
+      invoiceNo: r.invoice_no,
+      date: r.date,
+      customerName: r.customer_name,
+      customerPhone: r.phone,
+      items: r.items || [],
+      total: Number(r.grand_total || 0),
+      grandTotal: Number(r.grand_total || 0),
+      paidAmount: Number(r.paid_amount || 0),
+      balanceDue: Number(r.balance_due || 0),
+      paymentStatus: r.payment_status || "PAID",
+      paymentMode: r.payment_mode || "UPI / QR"
+    });
+  });
+
+  var products = prodRows.map(function(r) {
+    return {
+      id: r.id,
+      description: r.description || "",
+      hsn: r.hsn || "",
+      packSize: r.pack_size || "",
+      unit: r.unit || "NOS",
+      rate: Number(r.rate || 0),
+      discount: Number(r.discount || 0),
+      price: Number(r.price || 0),
+      stock: Number(r.stock || 0),
+      totalValue: Number(r.total_value || 0),
+      status: r.status || "In Stock",
+      barcode: r.barcode || ""
+    };
+  });
+
+  var parties = partiesFromSettings || custRows.map(function(r) {
+    return {
+      id: r.id,
+      name: r.name || "",
+      phone: r.phone || "",
+      email: r.email || "",
+      address: r.address || "",
+      gstin: r.gstin || "",
+      balance: Number(r.balance || 0)
+    };
+  });
+
+  return {
+    source: "supabase",
+    invoices: invoices,
+    products: products,
+    parties: parties,
+    settings: settingsObj
+  };
+}
+
+function buildTempExcelBlobFromData(compName, fileDate, invoices, products, parties) {
+  var tempSs = null;
+  try {
+    tempSs = SpreadsheetApp.create("TMP_Backup_" + fileDate);
+    var invSheet = tempSs.getActiveSheet().setName("Invoices");
+    var invRows = [["Invoice No", "Date", "Customer Name", "Phone", "Total", "Paid", "Balance", "Status", "Mode"]];
+    for (var i = 0; i < invoices.length; i++) {
+      var inv = invoices[i];
+      invRows.push([
+        inv.invoiceNo || inv.id || "",
+        inv.date || inv.invoiceDate || "",
+        inv.customerName || "",
+        inv.customerPhone || inv.phone || "",
+        Number(inv.grandTotal || inv.total || 0),
+        Number(inv.paidAmount || 0),
+        Number(inv.balanceDue || 0),
+        inv.paymentStatus || "",
+        inv.paymentMode || ""
+      ]);
+    }
+    invSheet.getRange(1, 1, invRows.length, invRows[0].length).setValues(invRows);
+
+    var prodSheet = tempSs.insertSheet("Products");
+    var prodRows = [["ID", "Description", "HSN", "Pack Size", "Unit", "Rate", "Discount %", "Price", "Stock", "Total Value", "Status"]];
+    for (var p = 0; p < products.length; p++) {
+      var pr = products[p];
+      prodRows.push([
+        pr.id || "", pr.description || "", pr.hsn || "", pr.packSize || "", pr.unit || "",
+        Number(pr.rate || 0), Number(pr.discount || 0), Number(pr.price || 0),
+        Number(pr.stock || 0), Number(pr.totalValue || 0), pr.status || ""
+      ]);
+    }
+    prodSheet.getRange(1, 1, prodRows.length, prodRows[0].length).setValues(prodRows);
+
+    var custSheet = tempSs.insertSheet("Customers");
+    var custRows = [["ID", "Name", "Phone", "Email", "GSTIN", "Address", "Balance"]];
+    for (var c = 0; c < parties.length; c++) {
+      var cu = parties[c];
+      custRows.push([
+        cu.id || "", cu.name || "", cu.phone || "", cu.email || "",
+        cu.gstin || "", cu.address || "", Number(cu.balance || 0)
+      ]);
+    }
+    custSheet.getRange(1, 1, custRows.length, custRows[0].length).setValues(custRows);
+    SpreadsheetApp.flush();
+
+    var url = "https://docs.google.com/feeds/download/spreadsheets/Export?key=" + tempSs.getId() + "&exportFormat=xlsx";
+    var res = UrlFetchApp.fetch(url, {
+      method: "get",
+      headers: { "Authorization": "Bearer " + ScriptApp.getOAuthToken() },
+      muteHttpExceptions: true
+    });
+    if (res && res.getResponseCode() === 200) {
+      return res.getBlob().setName(compName.replace(/[^a-zA-Z0-9]/g, "_") + "_Master_Database_" + fileDate + ".xlsx");
+    }
+  } catch (e) {
+    Logger.log("Temp Excel export note: " + e.message);
+  } finally {
+    if (tempSs) {
+      try { DriveApp.getFileById(tempSs.getId()).setTrashed(true); } catch (_) {}
+    }
+  }
+  return null;
 }
 
 function triggerWeeklyStoreBackup() {
@@ -2214,17 +2496,38 @@ function triggerMonthlyStoreBackup() {
 
 function runScheduledCloudBackup(scheduleType) {
   try {
-    var ss = getMasterSpreadsheet();
-    var invoices = readInvoicesFromSheet(ss);
-    var products = readInventoryFromSheet(ss);
-    var parties = readCustomersFromSheet(ss);
-    var rawSettings = readGlobalSettings(ss);
+    var ss = null;
+    var snap = null;
+    try {
+      snap = fetchSupabaseBackupSnapshot();
+    } catch (sbErr) {
+      Logger.log("Supabase backup snapshot failed, falling back to Google Sheets: " + sbErr.message);
+    }
 
-    var targetEmail = (rawSettings && rawSettings.company && rawSettings.company.email) || "kandukurijagan99@gmail.com";
+    var invoices = [];
+    var products = [];
+    var parties = [];
+    var rawSettings = {};
+    if (snap) {
+      invoices = snap.invoices;
+      products = snap.products;
+      parties = snap.parties;
+      rawSettings = snap.settings;
+    } else {
+      ss = getMasterSpreadsheet();
+      invoices = readInvoicesFromSheet(ss);
+      products = readInventoryFromSheet(ss);
+      parties = readCustomersFromSheet(ss);
+      rawSettings = readSettingsFromSheet(ss);
+    }
+
+    var configuredTarget = PropertiesService.getScriptProperties().getProperty("BACKUP_TARGET_EMAIL");
+    var targetEmail = (configuredTarget || (rawSettings && rawSettings.company && rawSettings.company.email) || "kandukurijagan99@gmail.com").trim().toLowerCase();
 
     var backupObj = {
       app: "Aaryan Aqua GST Billing & Store Management",
-      version: "5.29.0",
+      version: "5.4.0",
+      source: snap ? "supabase" : "google_sheets",
       exportDate: new Date().toISOString(),
       scheduleType: scheduleType,
       invoices: invoices,
@@ -2236,19 +2539,23 @@ function runScheduledCloudBackup(scheduleType) {
     var compName = (rawSettings && rawSettings.company && rawSettings.company.name) || "AARYAN_AQUA";
     var fileDate = Utilities.formatDate(new Date(), "Asia/Kolkata", "yyyy-MM-dd");
     var excelBlob = null;
-    try {
-      var url = "https://docs.google.com/feeds/download/spreadsheets/Export?key=" + ss.getId() + "&exportFormat=xlsx";
-      var params = {
-        method: "get",
-        headers: { "Authorization": "Bearer " + ScriptApp.getOAuthToken() },
-        muteHttpExceptions: true
-      };
-      var res = UrlFetchApp.fetch(url, params);
-      if (res && res.getResponseCode() === 200) {
-        excelBlob = res.getBlob().setName(compName.replace(/[^a-zA-Z0-9]/g, "_") + "_Master_Database_" + fileDate + ".xlsx");
+    if (snap) {
+      excelBlob = buildTempExcelBlobFromData(compName, fileDate, invoices, products, parties);
+    } else if (ss) {
+      try {
+        var url = "https://docs.google.com/feeds/download/spreadsheets/Export?key=" + ss.getId() + "&exportFormat=xlsx";
+        var params = {
+          method: "get",
+          headers: { "Authorization": "Bearer " + ScriptApp.getOAuthToken() },
+          muteHttpExceptions: true
+        };
+        var res = UrlFetchApp.fetch(url, params);
+        if (res && res.getResponseCode() === 200) {
+          excelBlob = res.getBlob().setName(compName.replace(/[^a-zA-Z0-9]/g, "_") + "_Master_Database_" + fileDate + ".xlsx");
+        }
+      } catch (eXls) {
+        Logger.log("Automated spreadsheet export to xlsx error: " + eXls.message);
       }
-    } catch (eXls) {
-      Logger.log("Automated spreadsheet export to xlsx error: " + eXls.message);
     }
 
     handleEmailBackupRequest({

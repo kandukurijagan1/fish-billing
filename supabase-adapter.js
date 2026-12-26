@@ -8,24 +8,71 @@
     url: (typeof process !== "undefined" && process.env && process.env.SUPABASE_URL) ||
          (typeof window !== "undefined" && window.SUPABASE_URL) || 
          (typeof localStorage !== "undefined" && localStorage.getItem("aaryan_supabase_url")) || 
-         "https://tfncblvaaemkbtvqnpdn.supabase.co",
+         "https://ynlkftlvksptaxtpmhkg.supabase.co",
     anonKey: (typeof process !== "undefined" && process.env && process.env.SUPABASE_ANON_KEY) ||
              (typeof window !== "undefined" && window.SUPABASE_ANON_KEY) || 
              (typeof localStorage !== "undefined" && localStorage.getItem("aaryan_supabase_anon_key")) || 
-             "sb_publishable_D7LL7bdXwN1kEUeV3JEygQ_AdM_366s"
+             "sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A"
   };
 
   let client = null;
   let realtimeChannel = null;
   const realtimeListeners = new Set();
-  let requestTokens = 30;
+  const inFlightReads = new Map();
+  let partiesListCache = null;
+  let partiesListCacheAt = 0;
+  let authCheckCache = null;
+  let authCheckCacheAt = 0;
+  const PARTIES_CACHE_TTL_MS = 10000;
+  const AUTH_CACHE_TTL_MS = 60000;
+  let requestTokens = 60;
   let lastTokenRefill = Date.now();
+
+  function invalidatePartiesCache() {
+    partiesListCache = null;
+    partiesListCacheAt = 0;
+  }
+
+  function invalidateAuthCache() {
+    authCheckCache = null;
+    authCheckCacheAt = 0;
+  }
+
+  function dedupeRead(key, fn) {
+    if (inFlightReads.has(key)) return inFlightReads.get(key);
+    const p = Promise.resolve().then(fn).finally(() => {
+      inFlightReads.delete(key);
+    });
+    inFlightReads.set(key, p);
+    return p;
+  }
+
+  async function runBatchesInParallel(items, batchSize, concurrency, worker) {
+    const chunks = [];
+    for (let i = 0; i < items.length; i += batchSize) {
+      chunks.push(items.slice(i, i + batchSize));
+    }
+    let idx = 0;
+    let firstError = null;
+    async function runWorker() {
+      while (idx < chunks.length && !firstError) {
+        const myIdx = idx++;
+        const err = await worker(chunks[myIdx]);
+        if (err && !firstError) firstError = err;
+      }
+    }
+    const workers = [];
+    const pool = Math.min(concurrency, chunks.length);
+    for (let w = 0; w < pool; w++) workers.push(runWorker());
+    await Promise.all(workers);
+    return firstError;
+  }
 
   // Security: Token-bucket rate limiter to prevent DDoS / runaway request storms
   function checkRateLimit() {
     const now = Date.now();
     const elapsed = (now - lastTokenRefill) / 1000;
-    requestTokens = Math.min(30, requestTokens + elapsed * 10);
+    requestTokens = Math.min(60, requestTokens + elapsed * 25);
     lastTokenRefill = now;
     if (requestTokens < 1) {
       console.warn("[Supabase Security] Request rate throttled to protect database bandwidth.");
@@ -33,6 +80,11 @@
     }
     requestTokens -= 1;
     return true;
+  }
+
+  // Security: Quote PostgREST filter values to prevent .or() filter injection
+  function quotePgVal(val) {
+    return `"${String(val).replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`;
   }
 
   // Security: Prototype pollution & injection defense
@@ -75,8 +127,13 @@
 
   function initClient() {
     if (client) return client;
+    const isBrowser = typeof window !== "undefined";
     const clientOptions = {
-      auth: { persistSession: false, autoRefreshToken: false },
+      auth: {
+        persistSession: isBrowser,
+        autoRefreshToken: isBrowser,
+        detectSessionInUrl: isBrowser
+      },
       realtime: { params: { eventsPerSecond: 20 } },
       global: {
         headers: {
@@ -122,7 +179,163 @@
       return initClient();
     },
 
-    // --- INVOICES ---
+    // --- SUPABASE AUTH (Option A: Authenticated JWT Sessions + RLS) ---
+    async getSession() {
+      const sb = initClient();
+      if (!sb || !sb.auth) return { ok: false, session: null, user: null };
+      const { data, error } = await sb.auth.getSession();
+      if (error) return { ok: false, session: null, user: null, error };
+      return { ok: true, session: data?.session || null, user: data?.session?.user || null };
+    },
+
+    async getCurrentUser() {
+      const sb = initClient();
+      if (!sb || !sb.auth) return { ok: false, user: null };
+      const { data, error } = await sb.auth.getUser();
+      if (error) return { ok: false, user: null, error };
+      return { ok: true, user: data?.user || null };
+    },
+
+    async isGoogleProviderEnabled() {
+      if (!SUPABASE_CONFIG.url || !SUPABASE_CONFIG.anonKey || typeof fetch !== "function") return false;
+      try {
+        const res = await fetch(`${SUPABASE_CONFIG.url.replace(/\/+$/, "")}/auth/v1/settings`, {
+          headers: { apikey: SUPABASE_CONFIG.anonKey }
+        });
+        if (!res.ok) return false;
+        const data = await res.json();
+        return Boolean(data && data.external && data.external.google);
+      } catch (e) {
+        return false;
+      }
+    },
+
+    async checkAuthorizedUser(forceRefresh = false) {
+      const sb = initClient();
+      if (!sb || !sb.auth) return { ok: false, authorized: false, role: null };
+      const { data: sessData } = await sb.auth.getSession();
+      const user = sessData?.session?.user;
+      if (!user || !user.email || user.is_anonymous) {
+        invalidateAuthCache();
+        return { ok: true, authorized: false, role: null, email: user?.email || "" };
+      }
+      const email = String(user.email).trim().toLowerCase();
+      if (!forceRefresh && authCheckCache && authCheckCache.email === email && (Date.now() - authCheckCacheAt) < AUTH_CACHE_TTL_MS) {
+        return authCheckCache;
+      }
+      const { data, error } = await sb
+        .from("authorized_users")
+        .select("email, role, is_active")
+        .eq("email", email)
+        .maybeSingle();
+      if (error || !data || !data.is_active) {
+        return { ok: true, authorized: false, role: "viewer", email, error: error || null };
+      }
+      const isStaff = ["super_admin", "admin", "cashier", "operator"].includes(data.role);
+      authCheckCache = { ok: true, authorized: isStaff, role: data.role, email: data.email };
+      authCheckCacheAt = Date.now();
+      return authCheckCache;
+    },
+
+    onAuthStateChange(callback) {
+      const sb = initClient();
+      if (!sb || !sb.auth || typeof sb.auth.onAuthStateChange !== "function") return null;
+      return sb.auth.onAuthStateChange((event, session) => {
+        if (event === "SIGNED_IN" || event === "TOKEN_REFRESHED") {
+          if (realtimeListeners.size > 0) this.initRealtimeSubscription();
+        } else if (event === "SIGNED_OUT") {
+          invalidateAuthCache();
+          invalidatePartiesCache();
+          this.teardownRealtimeSubscription();
+        }
+        if (typeof callback === "function") {
+          try { callback(event, session); } catch (e) { console.warn("[Supabase Auth] listener error:", e); }
+        }
+      });
+    },
+
+    async signInWithGoogleOAuth(redirectTo) {
+      const sb = initClient();
+      if (!sb || !sb.auth) return { ok: false, error: "not_configured" };
+      const targetRedirect = redirectTo || (typeof window !== "undefined" && window.location ? window.location.origin + window.location.pathname : undefined);
+      const { data, error } = await sb.auth.signInWithOAuth({
+        provider: "google",
+        options: {
+          redirectTo: targetRedirect,
+          queryParams: { prompt: "select_account" }
+        }
+      });
+      if (error) return { ok: false, error };
+      return { ok: true, data };
+    },
+
+    async signInWithGoogleIdToken(idToken, nonce) {
+      const sb = initClient();
+      if (!sb || !sb.auth || !idToken) return { ok: false, error: "missing_token" };
+      const payload = { provider: "google", token: idToken };
+      if (nonce) payload.nonce = nonce;
+      const { data, error } = await sb.auth.signInWithIdToken(payload);
+      if (error) return { ok: false, error };
+      return { ok: true, session: data?.session || null, user: data?.user || null };
+    },
+
+    async signInWithEmailOtp(email, options = {}) {
+      const sb = initClient();
+      if (!sb || !sb.auth || !email) return { ok: false, error: "missing_email" };
+      const { data, error } = await sb.auth.signInWithOtp({
+        email: String(email).trim().toLowerCase(),
+        options: {
+          shouldCreateUser: options.shouldCreateUser !== false,
+          ...(options.emailRedirectTo ? { emailRedirectTo: options.emailRedirectTo } : {})
+        }
+      });
+      if (error) return { ok: false, error };
+      return { ok: true, data };
+    },
+
+    async verifyEmailOtp(email, token) {
+      const sb = initClient();
+      if (!sb || !sb.auth || !email || !token) return { ok: false, error: "missing_credentials" };
+      const { data, error } = await sb.auth.verifyOtp({
+        email: String(email).trim().toLowerCase(),
+        token: String(token).trim(),
+        type: "email"
+      });
+      if (error) return { ok: false, error };
+      return { ok: true, session: data?.session || null, user: data?.user || null };
+    },
+
+    async signInWithEmailPassword(email, password) {
+      const sb = initClient();
+      if (!sb || !sb.auth || !email || !password) return { ok: false, error: "missing_credentials" };
+      const { data, error } = await sb.auth.signInWithPassword({
+        email: String(email).trim().toLowerCase(),
+        password: String(password)
+      });
+      if (error) return { ok: false, error };
+      return { ok: true, session: data?.session || null, user: data?.user || null };
+    },
+
+    async signOut() {
+      invalidateAuthCache();
+      invalidatePartiesCache();
+      this.teardownRealtimeSubscription();
+      const sb = initClient();
+      if (!sb || !sb.auth) return { ok: true };
+      const { error } = await sb.auth.signOut();
+      if (error) return { ok: false, error };
+      return { ok: true };
+    },
+
+    async fetchAllData(options = {}) {
+      const [invoicesRes, productsRes, customersRes, settingsRes] = await Promise.all([
+        this.fetchInvoices(options),
+        this.fetchProducts(options),
+        this.fetchCustomers(options),
+        this.fetchSettings()
+      ]);
+      return { invoicesRes, productsRes, customersRes, settingsRes };
+    },
     async upsertInvoice(inv) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       if (!checkRateLimit()) return { ok: false, throttled: true };
@@ -189,7 +402,7 @@
           customer_name: custName,
           phone: phone,
           items: items,
-          subtotal: Number(inv.subtotal || raw.subtotal || gTot),
+          subtotal: Number(inv.subtotal !== undefined ? inv.subtotal : (raw.subtotal !== undefined ? raw.subtotal : gTot)),
           tax: Number(inv.tax || raw.tax || 0),
           cgst: Number(inv.cgst || (raw.totals && raw.totals.cgst) || 0),
           sgst: Number(inv.sgst || (raw.totals && raw.totals.sgst) || 0),
@@ -205,31 +418,33 @@
           transport_name: String(inv.transportName || raw.transportName || ""),
           destination: String(inv.destination || raw.destination || ""),
           raw_data: inv,
-          is_deleted: false,
+          is_deleted: Boolean(inv.isDeleted || inv._deleted),
           updated_at: new Date().toISOString()
         };
       });
 
-      for (let i = 0; i < rows.length; i += 50) {
-        const chunk = rows.slice(i, i + 50);
+      const batchErr = await runBatchesInParallel(rows, 100, 3, async (chunk) => {
         const { error } = await sb.from("invoices").upsert(chunk, { onConflict: "id" });
         if (error) {
           console.error("[Supabase] bulkUpsertInvoices chunk error:", error);
-          return { ok: false, error };
+          return error;
         }
-      }
+        return null;
+      });
+      if (batchErr) return { ok: false, error: batchErr };
       return { ok: true, count: rows.length };
     },
 
     rowToInvoice(row) {
       if (!row) return null;
       const raw = row.raw_data || {};
-      const grandTot = Number(row.grand_total !== undefined && row.grand_total !== null ? row.grand_total : (raw.grandTotal || raw.total || 0));
-      const paidAmt = Number(row.paid_amount !== undefined && row.paid_amount !== null ? row.paid_amount : (raw.paidAmount || 0));
-      const balDue = Number(row.balance_due !== undefined && row.balance_due !== null ? row.balance_due : (raw.balanceDue !== undefined ? raw.balanceDue : Math.max(0, grandTot - paidAmt)));
-      const hist = Array.isArray(raw.paymentHistory) ? raw.paymentHistory : [];
+      const { details: _nestedDetails, ...rawFlat } = raw;
+      const grandTot = Number(row.grand_total !== undefined && row.grand_total !== null ? row.grand_total : (rawFlat.grandTotal || rawFlat.total || 0));
+      const paidAmt = Number(row.paid_amount !== undefined && row.paid_amount !== null ? row.paid_amount : (rawFlat.paidAmount || 0));
+      const balDue = Number(row.balance_due !== undefined && row.balance_due !== null ? row.balance_due : (rawFlat.balanceDue !== undefined ? rawFlat.balanceDue : Math.max(0, grandTot - paidAmt)));
+      const hist = Array.isArray(rawFlat.paymentHistory) ? rawFlat.paymentHistory : [];
       return {
-        ...raw,
+        ...rawFlat,
         id: row.id,
         invoiceNo: row.invoice_no,
         date: row.date,
@@ -244,7 +459,7 @@
         paymentMode: row.payment_mode || "Cash",
         paymentHistory: hist,
         details: {
-          ...raw,
+          ...rawFlat,
           id: row.id,
           invoiceNo: row.invoice_no,
           date: row.date,
@@ -304,33 +519,36 @@
         const snap = getDemoSnapshot();
         return { ok: true, invoices: (snap && snap.invoices) ? JSON.parse(JSON.stringify(snap.invoices)) : [] };
       }
-      if (!checkRateLimit()) return { ok: false, throttled: true };
-      const sb = initClient();
-      if (!sb) return { ok: false, error: "not_configured" };
+      const dedupeKey = `invoices:${options.since || 'all'}:${options.limit || 'all'}`;
+      return dedupeRead(dedupeKey, async () => {
+        if (!checkRateLimit()) return { ok: false, throttled: true };
+        const sb = initClient();
+        if (!sb) return { ok: false, error: "not_configured" };
 
-      let query = sb
-        .from("invoices")
-        .select("*")
-        .eq("is_deleted", false)
-        .order("created_at", { ascending: false });
+        let query = sb
+          .from("invoices")
+          .select("*")
+          .eq("is_deleted", false)
+          .order("created_at", { ascending: false });
 
-      if (options.since) {
-        query = query.gt("updated_at", options.since);
-      }
-      if (options.limit) {
-        query = query.limit(options.limit);
-      }
+        if (options.since) {
+          query = query.gt("updated_at", options.since);
+        }
+        if (options.limit) {
+          query = query.limit(options.limit);
+        }
 
-      const { data, error } = await query;
+        const { data, error } = await query;
 
-      if (error) {
-        console.error("[Supabase] Fetch invoices failed:", error);
-        return { ok: false, error };
-      }
+        if (error) {
+          console.error("[Supabase] Fetch invoices failed:", error);
+          return { ok: false, error };
+        }
 
-      const invoices = (data || []).map(row => this.rowToInvoice(row)).filter(Boolean);
+        const invoices = (data || []).map(row => this.rowToInvoice(row)).filter(Boolean);
 
-      return { ok: true, invoices };
+        return { ok: true, invoices };
+      });
     },
 
     async deleteInvoice(idOrInvoiceNo) {
@@ -338,18 +556,25 @@
       const sb = initClient();
       if (!sb || !idOrInvoiceNo) return { ok: false, error: "not_configured" };
 
-      const clean = String(idOrInvoiceNo).trim().replace(/^#/, '');
+      const rawId = String(idOrInvoiceNo).trim();
+      const clean = rawId.replace(/^#/, '');
       try {
-        const filter = `id.eq.${idOrInvoiceNo},id.eq.${clean},invoice_no.eq.${idOrInvoiceNo},invoice_no.eq.${clean}`;
+        const filter = `id.eq.${quotePgVal(rawId)},id.eq.${quotePgVal(clean)},invoice_no.eq.${quotePgVal(rawId)},invoice_no.eq.${quotePgVal(clean)}`;
         const upRes = await sb.from("invoices")
           .update({ is_deleted: true, updated_at: new Date().toISOString() })
           .or(filter);
-        if (upRes && upRes.error) console.error("[Supabase] deleteInvoice update error:", upRes.error);
+        if (upRes && upRes.error) {
+          console.error("[Supabase] deleteInvoice update error:", upRes.error);
+          return { ok: false, error: upRes.error };
+        }
 
         const delRes = await sb.from("invoices")
           .delete()
           .or(filter);
-        if (delRes && delRes.error) console.error("[Supabase] deleteInvoice delete error:", delRes.error);
+        if (delRes && delRes.error) {
+          console.error("[Supabase] deleteInvoice delete error:", delRes.error);
+          return { ok: false, error: delRes.error };
+        }
 
         return { ok: true };
       } catch (err) {
@@ -364,8 +589,10 @@
       if (!sb) return { ok: false, error: "not_configured" };
 
       try {
-        await sb.from("invoices").update({ is_deleted: true, updated_at: new Date().toISOString() }).neq("id", "___nonexistent___");
-        await sb.from("invoices").delete().neq("id", "___nonexistent___");
+        const upRes = await sb.from("invoices").update({ is_deleted: true, updated_at: new Date().toISOString() }).neq("id", "___nonexistent___");
+        if (upRes && upRes.error) return { ok: false, error: upRes.error };
+        const delRes = await sb.from("invoices").delete().neq("id", "___nonexistent___");
+        if (delRes && delRes.error) return { ok: false, error: delRes.error };
         return { ok: true };
       } catch (err) {
         console.error("[Supabase] Clear all invoices error:", err);
@@ -376,22 +603,24 @@
     // --- PRODUCTS ---
     async upsertProduct(p) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
       if (!sb || !p || !p.id) return { ok: false, error: "not_configured" };
 
+      const sp = sanitizePayload(p);
       const row = {
-        id: String(p.id),
-        description: String(p.description || ""),
-        hsn: String(p.hsn || ""),
-        pack_size: String(p.packSize || p.pack_size || ""),
-        unit: String(p.unit || "NOS"),
-        rate: Number(p.rate || 0),
-        discount: Number(p.discount || 0),
-        price: Number(p.price || p.rate || 0),
-        stock: Number(p.stock || 0),
-        total_value: Number(p.totalValue || (p.stock * (p.price || p.rate)) || 0),
-        status: String(p.status || "In Stock"),
-        is_deleted: Boolean(p.isDeleted || p._deleted),
+        id: String(sp.id),
+        description: String(sp.description || ""),
+        hsn: String(sp.hsn || ""),
+        pack_size: String(sp.packSize || sp.pack_size || ""),
+        unit: String(sp.unit || "NOS"),
+        rate: Number(sp.rate || 0),
+        discount: Number(sp.discount || 0),
+        price: Number(sp.price !== undefined ? sp.price : (sp.rate || 0)),
+        stock: Number(sp.stock || 0),
+        total_value: Number(sp.totalValue !== undefined ? sp.totalValue : ((sp.stock || 0) * (sp.price !== undefined ? sp.price : (sp.rate || 0)))),
+        status: String(sp.status || "In Stock"),
+        is_deleted: Boolean(sp.isDeleted || sp._deleted),
         updated_at: new Date().toISOString()
       };
 
@@ -402,9 +631,11 @@
 
     async saveAllProducts(products) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
       if (!sb || !Array.isArray(products) || products.length === 0) return { ok: false };
-      const rows = products.map(p => ({
+      const safeProducts = sanitizePayload(products);
+      const rows = safeProducts.map(p => ({
         id: String(p.id),
         description: String(p.description || ""),
         hsn: String(p.hsn || ""),
@@ -412,19 +643,23 @@
         unit: String(p.unit || "NOS"),
         rate: Number(p.rate || 0),
         discount: Number(p.discount || 0),
-        price: Number(p.price || p.rate || 0),
+        price: Number(p.price !== undefined ? p.price : (p.rate || 0)),
         stock: Number(p.stock || 0),
-        total_value: Number(p.totalValue || (p.stock * (p.price || p.rate)) || 0),
+        total_value: Number(p.totalValue !== undefined ? p.totalValue : ((p.stock || 0) * (p.price !== undefined ? p.price : (p.rate || 0)))),
         status: String(p.status || "In Stock"),
         is_deleted: Boolean(p.isDeleted || p._deleted),
         updated_at: new Date().toISOString()
       }));
-      const { error } = await sb.from("products").upsert(rows, { onConflict: "id" });
-      if (error) {
-        console.error("[Supabase] saveAllProducts error:", error);
-        return { ok: false, error };
-      }
-      return { ok: true };
+      const batchErr = await runBatchesInParallel(rows, 100, 3, async (chunk) => {
+        const { error } = await sb.from("products").upsert(chunk, { onConflict: "id" });
+        if (error) {
+          console.error("[Supabase] saveAllProducts error:", error);
+          return error;
+        }
+        return null;
+      });
+      if (batchErr) return { ok: false, error: batchErr };
+      return { ok: true, count: rows.length };
     },
 
     async bulkUpsertProducts(products) {
@@ -440,35 +675,41 @@
         const snap = getDemoSnapshot();
         return { ok: true, products: (snap && snap.products) ? JSON.parse(JSON.stringify(snap.products)) : [] };
       }
-      if (!checkRateLimit()) return { ok: false, throttled: true };
-      const sb = initClient();
-      if (!sb) return { ok: false, error: "not_configured" };
+      const dedupeKey = `products:${options.since || 'all'}`;
+      return dedupeRead(dedupeKey, async () => {
+        if (!checkRateLimit()) return { ok: false, throttled: true };
+        const sb = initClient();
+        if (!sb) return { ok: false, error: "not_configured" };
 
-      let query = sb
-        .from("products")
-        .select("*")
-        .eq("is_deleted", false)
-        .order("description", { ascending: true });
+        let query = sb
+          .from("products")
+          .select("*")
+          .eq("is_deleted", false)
+          .order("description", { ascending: true });
 
-      if (options.since) {
-        query = query.gt("updated_at", options.since);
-      }
+        if (options.since) {
+          query = query.gt("updated_at", options.since);
+        }
 
-      const { data, error } = await query;
+        const { data, error } = await query;
 
-      if (error) return { ok: false, error };
+        if (error) return { ok: false, error };
 
-      const products = (data || []).map(row => this.rowToProduct(row)).filter(Boolean);
+        const products = (data || []).map(row => this.rowToProduct(row)).filter(Boolean);
 
-      return { ok: true, products };
+        return { ok: true, products };
+      });
     },
 
     async deleteProduct(id) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
       const sb = initClient();
       if (!sb || !id) return { ok: false };
       try {
-        await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).eq("id", String(id));
-        await sb.from("products").delete().eq("id", String(id));
+        const upRes = await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).eq("id", String(id));
+        if (upRes && upRes.error) return { ok: false, error: upRes.error };
+        const delRes = await sb.from("products").delete().eq("id", String(id));
+        if (delRes && delRes.error) return { ok: false, error: delRes.error };
         return { ok: true };
       } catch (err) {
         console.error("[Supabase] deleteProduct error:", err);
@@ -481,8 +722,10 @@
       const sb = initClient();
       if (!sb) return { ok: false };
       try {
-        await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).neq("id", "___nonexistent___");
-        await sb.from("products").delete().neq("id", "___nonexistent___");
+        const upRes = await sb.from("products").update({ is_deleted: true, updated_at: new Date().toISOString() }).neq("id", "___nonexistent___");
+        if (upRes && upRes.error) return { ok: false, error: upRes.error };
+        const delRes = await sb.from("products").delete().neq("id", "___nonexistent___");
+        if (delRes && delRes.error) return { ok: false, error: delRes.error };
         return { ok: true };
       } catch (err) {
         console.error("[Supabase] clearAllProducts error:", err);
@@ -493,61 +736,70 @@
     // --- CUSTOMERS & PARTIES ---
     async upsertCustomer(c) {
       if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
       if (!sb || !c || !c.id) return { ok: false, error: "not_configured" };
-
-      // Also persist rich party details into settings.parties_list
-      try {
-        const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-        let list = (pData && Array.isArray(pData.value)) ? pData.value : [];
-        const idx = list.findIndex(p => p && (String(p.id) === String(c.id) || String(p.name) === String(c.name)));
-        if (idx >= 0) {
-          list[idx] = Object.assign({}, list[idx], c);
-        } else {
-          list.push(c);
-        }
-        await sb.from("settings").upsert({
-          key: "parties_list",
-          value: list,
-          updated_at: new Date().toISOString()
-        }, { onConflict: "key" });
-      } catch (err) {
-        console.warn("[Supabase] sync parties_list on upsertCustomer error:", err);
-      }
+      const sc = sanitizePayload(c);
 
       const row = {
-        id: String(c.id),
-        name: String(c.name || ""),
-        phone: String(c.phone || ""),
-        email: String(c.email || ""),
-        address: String(c.address || ""),
-        gstin: String(c.gstin || ""),
-        balance: Number(c.balance || 0),
-        is_deleted: Boolean(c.isDeleted || c._deleted),
+        id: String(sc.id),
+        name: String(sc.name || ""),
+        phone: String(sc.phone || ""),
+        email: String(sc.email || ""),
+        address: String(sc.address || ""),
+        gstin: String(sc.gstin || ""),
+        balance: Number(sc.balance || 0),
+        is_deleted: Boolean(sc.isDeleted || sc._deleted),
         updated_at: new Date().toISOString()
       };
 
-      const { data, error } = await sb.from("customers").upsert(row, { onConflict: "id" });
-      if (error) return { ok: false, error };
-      return { ok: true, data };
+      // Run customers table upsert and settings.parties_list sync in parallel to halve latency
+      const syncPartiesList = async () => {
+        try {
+          let list = (partiesListCache && (Date.now() - partiesListCacheAt) < PARTIES_CACHE_TTL_MS)
+            ? partiesListCache.slice()
+            : null;
+          if (!list) {
+            const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+            list = (pData && Array.isArray(pData.value)) ? pData.value : [];
+          }
+          const idx = list.findIndex(p => p && (String(p.id) === String(sc.id) || String(p.name) === String(sc.name)));
+          if (idx >= 0) {
+            list[idx] = Object.assign({}, list[idx], sc);
+          } else {
+            list.push(sc);
+          }
+          partiesListCache = list;
+          partiesListCacheAt = Date.now();
+          await sb.from("settings").upsert({
+            key: "parties_list",
+            value: list,
+            updated_at: new Date().toISOString()
+          }, { onConflict: "key" });
+        } catch (err) {
+          invalidatePartiesCache();
+          console.warn("[Supabase] sync parties_list on upsertCustomer error:", err);
+        }
+      };
+
+      const [custRes] = await Promise.all([
+        sb.from("customers").upsert(row, { onConflict: "id" }),
+        syncPartiesList()
+      ]);
+      if (custRes.error) return { ok: false, error: custRes.error };
+      return { ok: true, data: custRes.data };
     },
 
     async saveAllCustomers(customers) {
+      if (isDemoActive()) return { ok: true, isDemo: true, blocked: true };
+      if (!checkRateLimit()) return { ok: false, throttled: true };
       const sb = initClient();
       if (!sb || !Array.isArray(customers) || customers.length === 0) return { ok: false };
+      const safeCustomers = sanitizePayload(customers);
 
-      // Save rich party array to settings.parties_list
-      try {
-        await sb.from("settings").upsert({
-          key: "parties_list",
-          value: customers,
-          updated_at: new Date().toISOString()
-        }, { onConflict: "key" });
-      } catch (err) {
-        console.warn("[Supabase] settings parties_list save error:", err);
-      }
-
-      const rows = customers.map(c => ({
+      partiesListCache = safeCustomers;
+      partiesListCacheAt = Date.now();
+      const rows = safeCustomers.map(c => ({
         id: String(c.id),
         name: String(c.name || ""),
         phone: String(c.phone || ""),
@@ -558,12 +810,38 @@
         is_deleted: Boolean(c.isDeleted || c._deleted),
         updated_at: new Date().toISOString()
       }));
-      const { error } = await sb.from("customers").upsert(rows, { onConflict: "id" });
-      if (error) {
-        console.error("[Supabase] saveAllCustomers error:", error);
-        return { ok: false, error };
-      }
-      return { ok: true };
+
+      // Save parties_list and chunked customer rows concurrently
+      const savePartiesList = async () => {
+        try {
+          const { error: listErr } = await sb.from("settings").upsert({
+            key: "parties_list",
+            value: safeCustomers,
+            updated_at: new Date().toISOString()
+          }, { onConflict: "key" });
+          if (listErr) {
+            invalidatePartiesCache();
+            console.warn("[Supabase] settings parties_list save error:", listErr);
+          }
+        } catch (err) {
+          invalidatePartiesCache();
+          console.warn("[Supabase] settings parties_list save error:", err);
+        }
+      };
+
+      const [, batchErr] = await Promise.all([
+        savePartiesList(),
+        runBatchesInParallel(rows, 100, 3, async (chunk) => {
+          const { error } = await sb.from("customers").upsert(chunk, { onConflict: "id" });
+          if (error) {
+            console.error("[Supabase] saveAllCustomers error:", error);
+            return error;
+          }
+          return null;
+        })
+      ]);
+      if (batchErr) return { ok: false, error: batchErr };
+      return { ok: true, count: rows.length };
     },
 
     async fetchCustomers(options = {}) {
@@ -571,61 +849,71 @@
         const snap = getDemoSnapshot();
         return { ok: true, customers: (snap && snap.parties) ? JSON.parse(JSON.stringify(snap.parties)) : [] };
       }
-      if (!checkRateLimit()) return { ok: false, throttled: true };
-      const sb = initClient();
-      if (!sb) return { ok: false, error: "not_configured" };
+      const dedupeKey = `customers:${options.since || 'all'}`;
+      return dedupeRead(dedupeKey, async () => {
+        if (!checkRateLimit()) return { ok: false, throttled: true };
+        const sb = initClient();
+        if (!sb) return { ok: false, error: "not_configured" };
 
-      let deletedPartyIds = [];
-      try {
-        if (typeof localStorage !== "undefined") {
-          deletedPartyIds = JSON.parse(localStorage.getItem("deleted_party_ids")) || [];
+        let deletedPartyIds = [];
+        try {
+          if (typeof localStorage !== "undefined") {
+            deletedPartyIds = JSON.parse(localStorage.getItem("deleted_party_ids")) || [];
+          }
+        } catch(e){}
+
+        const filterParties = (arr) => arr.filter(p => {
+          if (!p) return false;
+          const pId = String(p.id || '').trim();
+          const pName = String(p.name || '').trim();
+          return !deletedPartyIds.includes(pId) && !deletedPartyIds.includes(pName);
+        });
+
+        // Use short-TTL cache when fresh
+        if (!options.since && partiesListCache && (Date.now() - partiesListCacheAt) < PARTIES_CACHE_TTL_MS) {
+          return { ok: true, customers: filterParties(partiesListCache) };
         }
-      } catch(e){}
 
-      // 1. First retrieve rich parties_list from settings table (contains type, state, etc.)
-      try {
-        const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
-        if (pData && Array.isArray(pData.value)) {
-          const parties = pData.value.filter(p => {
-            if (!p) return false;
-            const pId = String(p.id || '').trim();
-            const pName = String(p.name || '').trim();
-            if (deletedPartyIds.includes(pId) || deletedPartyIds.includes(pName)) return false;
+        // 1. First retrieve rich parties_list from settings table (contains type, state, etc.)
+        try {
+          const { data: pData } = await sb.from("settings").select("value").eq("key", "parties_list").maybeSingle();
+          if (pData && Array.isArray(pData.value)) {
+            partiesListCache = pData.value;
+            partiesListCacheAt = Date.now();
+            return { ok: true, customers: filterParties(pData.value) };
+          }
+        } catch (e) {
+          console.warn("[Supabase] parties_list fetch note:", e);
+        }
+
+        // 2. Fallback to customers table
+        let query = sb
+          .from("customers")
+          .select("*")
+          .eq("is_deleted", false)
+          .order("name", { ascending: true });
+
+        if (options.since) {
+          query = query.gt("updated_at", options.since);
+        }
+
+        const { data, error } = await query;
+
+        if (error) return { ok: false, error };
+
+        const customers = (data || [])
+          .filter(row => {
+            if (!row) return false;
+            const rId = String(row.id || '').trim();
+            const rName = String(row.name || '').trim();
+            if (deletedPartyIds.includes(rId) || deletedPartyIds.includes(rName)) return false;
             return true;
-          });
-          return { ok: true, customers: parties };
-        }
-      } catch (e) {
-        console.warn("[Supabase] parties_list fetch note:", e);
-      }
+          })
+          .map(row => this.rowToCustomer(row))
+          .filter(Boolean);
 
-      // 2. Fallback to customers table
-      let query = sb
-        .from("customers")
-        .select("*")
-        .eq("is_deleted", false)
-        .order("name", { ascending: true });
-
-      if (options.since) {
-        query = query.gt("updated_at", options.since);
-      }
-
-      const { data, error } = await query;
-
-      if (error) return { ok: false, error };
-
-      const customers = (data || [])
-        .filter(row => {
-          if (!row) return false;
-          const rId = String(row.id || '').trim();
-          const rName = String(row.name || '').trim();
-          if (deletedPartyIds.includes(rId) || deletedPartyIds.includes(rName)) return false;
-          return true;
-        })
-        .map(row => this.rowToCustomer(row))
-        .filter(Boolean);
-
-      return { ok: true, customers };
+        return { ok: true, customers };
+      });
     },
 
     async deleteCustomer(id, name = "") {
@@ -634,14 +922,17 @@
       if (!sb || (!id && !name)) return { ok: false };
       const targetId = String(id || "").trim();
       const targetName = String(name || "").trim();
+      invalidatePartiesCache();
       try {
-        let filter = targetId ? `id.eq.${targetId}` : '';
+        let filter = targetId ? `id.eq.${quotePgVal(targetId)}` : '';
         if (targetName) {
-          filter = filter ? `${filter},name.eq.${targetName}` : `name.eq.${targetName}`;
+          filter = filter ? `${filter},name.eq.${quotePgVal(targetName)}` : `name.eq.${quotePgVal(targetName)}`;
         }
         if (filter) {
-          await sb.from("customers").update({ is_deleted: true, updated_at: new Date().toISOString() }).or(filter);
-          await sb.from("customers").delete().or(filter);
+          const upRes = await sb.from("customers").update({ is_deleted: true, updated_at: new Date().toISOString() }).or(filter);
+          if (upRes && upRes.error) return { ok: false, error: upRes.error };
+          const delRes = await sb.from("customers").delete().or(filter);
+          if (delRes && delRes.error) return { ok: false, error: delRes.error };
         }
 
         // Also remove from settings.parties_list
@@ -760,10 +1051,33 @@
       realtimeListeners.delete(callback);
     },
 
-    initRealtimeSubscription() {
+    teardownRealtimeSubscription() {
+      if (realtimeChannel) {
+        const sb = initClient();
+        try {
+          if (sb && typeof sb.removeChannel === "function") sb.removeChannel(realtimeChannel);
+          else if (typeof realtimeChannel.unsubscribe === "function") realtimeChannel.unsubscribe();
+        } catch (e) {}
+        realtimeChannel = null;
+      }
+    },
+
+    async initRealtimeSubscription() {
       if (isDemoActive()) return;
       const sb = initClient();
       if (!sb || typeof sb.channel !== 'function' || realtimeChannel) return;
+
+      // Require an authenticated non-anonymous session before opening Realtime channel under RLS
+      if (sb.auth && typeof sb.auth.getSession === "function") {
+        try {
+          const { data } = await sb.auth.getSession();
+          const user = data?.session?.user;
+          if (!user || user.is_anonymous) return;
+        } catch (e) {
+          return;
+        }
+      }
+      if (realtimeChannel) return;
 
       try {
         realtimeChannel = sb.channel('public_live_data_stream')

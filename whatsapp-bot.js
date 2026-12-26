@@ -38,15 +38,32 @@ const ALLOWED_ORIGINS = [
   'https://aaryan-aqua-billing.netlify.app',
   'https://kandukurijagan1.github.io',
   'http://localhost:3000',
+  'http://localhost:3001',
+  'http://localhost:5000',
   'http://localhost:8080',
   'http://127.0.0.1:3000',
+  'http://127.0.0.1:3001',
+  'http://127.0.0.1:5000',
   'http://127.0.0.1:8080'
 ];
 
+function isAllowedCorsOrigin(origin) {
+  if (!origin || origin === 'null') return true;
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+           (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1');
+  } catch (e) {
+    return false;
+  }
+}
+
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (!origin || origin === 'null' || ALLOWED_ORIGINS.includes(origin) || origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
+  if (isAllowedCorsOrigin(origin)) {
     res.header('Access-Control-Allow-Origin', origin || '*');
+    res.header('Vary', 'Origin');
   }
   res.header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
   res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
@@ -56,7 +73,7 @@ app.use((req, res, next) => {
 });
 app.use(cors({
   origin: (origin, callback) => {
-    if (!origin || origin === 'null' || ALLOWED_ORIGINS.includes(origin) || origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
+    if (isAllowedCorsOrigin(origin)) {
       callback(null, true);
     } else {
       callback(new Error('CORS blocked by WhatsApp Bot security policy'));
@@ -74,6 +91,8 @@ let pairingCode = null;
 let clientInfo = null;
 let errorMessage = null;
 let isInitializing = false;
+let isShuttingDown = false;
+let mqttReconnectTimer = null;
 let qrTimestamp = null;
 let activityLogs = [];
 
@@ -292,18 +311,19 @@ function initMqttBridge() {
     'wss://test.mosquitto.org:8081/mqtt'
   ];
   let brokerIdx = 0;
-  let reconnectTimer = null;
 
   function scheduleReconnect() {
-    if (reconnectTimer) return;
-    reconnectTimer = setTimeout(() => {
-      reconnectTimer = null;
+    if (isShuttingDown || mqttReconnectTimer) return;
+    mqttReconnectTimer = setTimeout(() => {
+      mqttReconnectTimer = null;
+      if (isShuttingDown) return;
       brokerIdx = (brokerIdx + 1) % brokers.length;
       connect();
-    }, 2500);
+    }, 3000);
   }
 
   function connect() {
+    if (isShuttingDown) return;
     if (mqttBridgeClient) {
       try { mqttBridgeClient.end(true); } catch (e) {}
       mqttBridgeClient = null;
@@ -519,10 +539,11 @@ function initMqttBridge() {
 
     mqttBridgeClient.on('error', (err) => {
       console.warn('MQTT mesh bridge error:', err.message);
-      scheduleReconnect();
+      if (!isShuttingDown) scheduleReconnect();
     });
 
     mqttBridgeClient.on('close', () => {
+      if (isShuttingDown) return;
       console.warn('MQTT mesh bridge closed, reconnecting to mesh...');
       scheduleReconnect();
     });
@@ -668,22 +689,68 @@ async function safeClientSendMessage(chatId, content, options = {}) {
   }
 }
 
-function fetchPdfBase64FromUrl(url) {
-  if (!url || !url.startsWith('http')) return Promise.resolve(null);
-  const clientMod = url.startsWith('https') ? require('https') : require('http');
+function isPrivateOrBlockedHost(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!h || h === 'localhost' || h.endsWith('.local') || h.endsWith('.internal')) return true;
+  if (h === '::1' || h.startsWith('fc') || h.startsWith('fd') || h.startsWith('fe80:')) return true;
+  const ipv4Match = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [, a, b] = ipv4Match.map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+function fetchPdfBase64FromUrl(rawUrl, redirectCount = 0) {
+  const MAX_REDIRECTS = 3;
+  const MAX_BYTES = 15 * 1024 * 1024;
+  if (!rawUrl || redirectCount > MAX_REDIRECTS) return Promise.resolve(null);
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch (e) {
+    return Promise.resolve(null);
+  }
+  if (parsed.protocol !== 'https:' || isPrivateOrBlockedHost(parsed.hostname)) {
+    console.warn('Blocked unsafe PDF URL fetch attempt:', parsed.hostname);
+    return Promise.resolve(null);
+  }
+  const httpsMod = require('https');
   return new Promise((resolve) => {
-    clientMod.get(url, (res) => {
+    const req = httpsMod.get(parsed.toString(), { timeout: 15000 }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-        return fetchPdfBase64FromUrl(res.headers.location).then(resolve);
+        res.resume();
+        let nextUrl;
+        try { nextUrl = new URL(res.headers.location, parsed).toString(); } catch (e) { return resolve(null); }
+        return fetchPdfBase64FromUrl(nextUrl, redirectCount + 1).then(resolve);
       }
-      if (res.statusCode !== 200) return resolve(null);
+      if (res.statusCode !== 200) {
+        res.resume();
+        return resolve(null);
+      }
       const chunks = [];
-      res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => {
-        const buf = Buffer.concat(chunks);
-        resolve(buf.toString('base64'));
+      let totalBytes = 0;
+      res.on('data', (chunk) => {
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_BYTES) {
+          req.destroy();
+          resolve(null);
+          return;
+        }
+        chunks.push(chunk);
       });
-    }).on('error', () => resolve(null));
+      res.on('end', () => {
+        if (totalBytes > MAX_BYTES) return;
+        resolve(Buffer.concat(chunks).toString('base64'));
+      });
+      res.on('error', () => resolve(null));
+    });
+    req.on('timeout', () => { req.destroy(); resolve(null); });
+    req.on('error', () => resolve(null));
   });
 }
 
@@ -761,7 +828,7 @@ async function safeClientSendPdf(chatId, filename, pdfBase64, caption = '') {
             to: actualChat.id,
             local: true,
             self: 'out',
-            t: parseInt(new Date().getTime() / 1000),
+            t: Math.floor(Date.now() / 1000),
             isNewMsg: true,
             type: 'document',
             ...ephemeralFields,
@@ -972,6 +1039,10 @@ async function initClient(options = {}) {
     });
 
     client.on('ready', () => {
+      if (global.authReadyCheck) {
+        clearInterval(global.authReadyCheck);
+        global.authReadyCheck = null;
+      }
       console.log('🎉 WhatsApp Bot is Ready and Connected!');
       status = 'CONNECTED';
       qrCodeDataUrl = null;
@@ -982,7 +1053,7 @@ async function initClient(options = {}) {
       const me = client.info || {};
       clientInfo = {
         pushname: me.pushname || 'Admin',
-        phone: me.wid?.user || '918367047947'
+        phone: me.wid?.user || ''
       };
       logActivity({ type: 'STATUS', status: 'CONNECTED', desc: 'Bot linked successfully' });
       broadcastStatus();
@@ -1000,16 +1071,20 @@ async function initClient(options = {}) {
     });
 
     client.on('auth_failure', (msg) => {
+      if (global.authReadyCheck) { clearInterval(global.authReadyCheck); global.authReadyCheck = null; }
       console.error('❌ Auth failure notice:', msg);
       status = 'AUTH_FAILURE';
       errorMessage = msg || 'Authentication failed';
       isInitializing = false;
       broadcastStatus();
-      console.log('🔄 Auth notice received. Retrying with preserved session in 5s...');
-      setTimeout(() => initClient({ forceClean: false, forceRestart: true }), 5000);
+      if (!isShuttingDown) {
+        console.log('🔄 Auth notice received. Retrying with preserved session in 5s...');
+        setTimeout(() => { if (!isShuttingDown) initClient({ forceClean: false, forceRestart: true }); }, 5000);
+      }
     });
 
     client.on('disconnected', (reason) => {
+      if (global.authReadyCheck) { clearInterval(global.authReadyCheck); global.authReadyCheck = null; }
       console.log('⚠️ Disconnected:', reason);
       status = 'DISCONNECTED';
       clientInfo = null;
@@ -1017,8 +1092,10 @@ async function initClient(options = {}) {
       logActivity({ type: 'STATUS', status: 'DISCONNECTED', desc: reason });
       broadcastStatus();
       // NEVER wipe session on disk automatically! Reconnect preserving session.
-      console.log(`🔄 Disconnected (${reason || 'idle/network'}). Auto-reconnecting with preserved session in 5s...`);
-      setTimeout(() => initClient({ forceClean: false, forceRestart: true }), 5000);
+      if (!isShuttingDown) {
+        console.log(`🔄 Disconnected (${reason || 'idle/network'}). Auto-reconnecting with preserved session in 5s...`);
+        setTimeout(() => { if (!isShuttingDown) initClient({ forceClean: false, forceRestart: true }); }, 5000);
+      }
     });
 
     await client.initialize();
@@ -1043,11 +1120,14 @@ app.get('/api/whatsapp/status', (req, res) => {
 });
 
 app.get('/api/whatsapp/events', (req, res) => {
+  const origin = req.headers.origin;
+  const corsOrigin = isAllowedCorsOrigin(origin) ? (origin || '*') : ALLOWED_ORIGINS[0];
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
     'Connection': 'keep-alive',
-    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Origin': corsOrigin,
+    'Vary': 'Origin',
     'Access-Control-Allow-Private-Network': 'true'
   });
   res.write(`data: ${JSON.stringify(getStatus())}\n\n`);
@@ -1070,7 +1150,7 @@ app.post('/api/whatsapp/refresh-qr', async (req, res) => {
 });
 
 app.post('/api/whatsapp/pair-code', async (req, res) => {
-  const { phone } = req.body;
+  const { phone } = req.body || {};
   if (!phone) return res.status(400).json({ ok: false, error: 'Phone number required' });
   try {
     const code = await handlePairCodeRequest(phone);
@@ -1095,7 +1175,7 @@ app.post('/api/whatsapp/restart', async (req, res) => {
 });
 
 app.post('/api/whatsapp/send-message', async (req, res) => {
-  const { phone, text } = req.body;
+  const { phone, text } = req.body || {};
   if (status !== 'CONNECTED' || !client) {
     return res.status(503).json({ ok: false, error: 'WhatsApp Bot not connected' });
   }
@@ -1112,7 +1192,7 @@ app.post('/api/whatsapp/send-message', async (req, res) => {
 });
 
 app.post('/api/whatsapp/send-invoice', async (req, res) => {
-  const { phone, text, filename, pdfBase64, pdfUrl, caption } = req.body;
+  const { phone, text, filename, pdfBase64, pdfUrl, caption } = req.body || {};
   if (status !== 'CONNECTED' || !client) {
     return res.status(503).json({ ok: false, error: 'WhatsApp Bot not connected' });
   }
@@ -1175,9 +1255,12 @@ app.get('/api/whatsapp/activity', (req, res) => {
 });
 
 app.get('/api/whatsapp/debug-inspect', async (req, res) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(403).json({ ok: false, error: 'Debug endpoint disabled in production' });
+  }
   try {
     if (!client || !client.pupPage) return res.json({ error: 'No client or pupPage' });
-    const targetPhone = req.query.phone || '918367047947';
+    const targetPhone = String(req.query.phone || '').replace(/\D/g, '');
     const data = await client.pupPage.evaluate(async (targetPhone) => {
       try {
         const chats = window.require('WAWebCollections').Chat.getModelsArray();
@@ -1231,11 +1314,32 @@ app.get('/api/whatsapp/debug-inspect', async (req, res) => {
 // ============================================================================
 // LOCAL MULTI-USER INSTANT SYNC ENGINE (< 2ms LOCAL / LAN SYNC & DISK PERSISTENCE)
 // ============================================================================
+function safeReadJsonFile(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const raw = fs.readFileSync(filePath, 'utf8');
+    if (!raw || !raw.trim()) return fallback;
+    return JSON.parse(raw);
+  } catch (e) {
+    console.warn(`Failed reading ${path.basename(filePath)}:`, e.message);
+    return fallback;
+  }
+}
+
+function safeWriteJsonFile(filePath, data) {
+  const tmpPath = filePath + '.tmp';
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmpPath, filePath);
+}
+
 app.get('/api/sync/events', (req, res) => {
+  const origin = req.headers.origin;
+  const corsOrigin = isAllowedCorsOrigin(origin) ? (origin || '*') : ALLOWED_ORIGINS[0];
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Origin', corsOrigin);
+  res.setHeader('Vary', 'Origin');
   res.flushHeaders();
 
   syncSseClients.add(res);
@@ -1248,10 +1352,10 @@ app.get('/api/sync/events', (req, res) => {
 
 app.get('/api/sync/state', (req, res) => {
   try {
-    const invoices = fs.existsSync(invoicesPath) ? JSON.parse(fs.readFileSync(invoicesPath, 'utf8') || '[]') : [];
-    const products = fs.existsSync(productsPath) ? JSON.parse(fs.readFileSync(productsPath, 'utf8') || '[]') : [];
-    const parties = fs.existsSync(partiesPath) ? JSON.parse(fs.readFileSync(partiesPath, 'utf8') || '[]') : [];
-    const settings = fs.existsSync(settingsPath) ? JSON.parse(fs.readFileSync(settingsPath, 'utf8') || '{}') : {};
+    const invoices = safeReadJsonFile(invoicesPath, []);
+    const products = safeReadJsonFile(productsPath, []);
+    const parties = safeReadJsonFile(partiesPath, []);
+    const settings = safeReadJsonFile(settingsPath, {});
     res.json({ ok: true, invoices, products, parties, settings, timestamp: Date.now() });
   } catch (err) {
     res.status(500).json({ ok: false, error: err.message });
@@ -1259,29 +1363,38 @@ app.get('/api/sync/state', (req, res) => {
 });
 
 app.post('/api/sync/push', (req, res) => {
-  const { action, type, payload, senderId } = req.body;
+  const { action, type, payload, senderId } = req.body || {};
   try {
-    if (action === 'save_invoice' && payload?.invoice) {
-      let invs = fs.existsSync(invoicesPath) ? JSON.parse(fs.readFileSync(invoicesPath, 'utf8') || '[]') : [];
-      const idx = invs.findIndex(i => i && (i.id === payload.invoice.id || i.invoiceNo === payload.invoice.invoiceNo));
-      if (idx > -1) invs[idx] = payload.invoice;
-      else invs.push(payload.invoice);
-      fs.writeFileSync(invoicesPath, JSON.stringify(invs, null, 2), 'utf8');
+    if (action === 'save_invoice' && payload?.invoice && typeof payload.invoice === 'object') {
+      const inv = payload.invoice;
+      let invs = safeReadJsonFile(invoicesPath, []);
+      if (!Array.isArray(invs)) invs = [];
+      const idx = invs.findIndex(i => {
+        if (!i) return false;
+        if (inv.id && i.id === inv.id) return true;
+        if (inv.invoiceNo && i.invoiceNo === inv.invoiceNo) return true;
+        return false;
+      });
+      if (idx > -1) invs[idx] = inv;
+      else invs.push(inv);
+      safeWriteJsonFile(invoicesPath, invs);
     }
     if (payload?.products && Array.isArray(payload.products)) {
-      fs.writeFileSync(productsPath, JSON.stringify(payload.products, null, 2), 'utf8');
+      safeWriteJsonFile(productsPath, payload.products);
     }
     if (payload?.parties && Array.isArray(payload.parties)) {
-      fs.writeFileSync(partiesPath, JSON.stringify(payload.parties, null, 2), 'utf8');
+      safeWriteJsonFile(partiesPath, payload.parties);
     }
     if (payload?.settings && typeof payload.settings === 'object') {
-      fs.writeFileSync(settingsPath, JSON.stringify(payload.settings, null, 2), 'utf8');
+      safeWriteJsonFile(settingsPath, payload.settings);
     }
     if (action === 'delete_record') {
-      if (payload?.type === 'invoice' || type === 'invoice') {
-        let invs = fs.existsSync(invoicesPath) ? JSON.parse(fs.readFileSync(invoicesPath, 'utf8') || '[]') : [];
+      const recType = payload?.type || type;
+      if (recType === 'invoice') {
+        let invs = safeReadJsonFile(invoicesPath, []);
+        if (!Array.isArray(invs)) invs = [];
         const delId = String(payload?.id || payload?.recordId || '').trim().toLowerCase();
-        const delNo = String(payload.invoiceNo || '').trim().toLowerCase();
+        const delNo = String(payload?.invoiceNo || '').trim().toLowerCase();
         invs = invs.filter(i => {
           if (!i) return false;
           const iId = String(i.id || '').trim().toLowerCase();
@@ -1290,15 +1403,17 @@ app.post('/api/sync/push', (req, res) => {
           if (delNo && (iNo === delNo || iNo.replace(/^#/, '') === delNo.replace(/^#/, ''))) return false;
           return true;
         });
-        fs.writeFileSync(invoicesPath, JSON.stringify(invs, null, 2), 'utf8');
-      } else if (payload?.type === 'product' || type === 'product') {
-        let prods = fs.existsSync(productsPath) ? JSON.parse(fs.readFileSync(productsPath, 'utf8') || '[]') : [];
+        safeWriteJsonFile(invoicesPath, invs);
+      } else if (recType === 'product' && payload?.id !== undefined) {
+        let prods = safeReadJsonFile(productsPath, []);
+        if (!Array.isArray(prods)) prods = [];
         prods = prods.filter(p => p && p.id !== payload.id);
-        fs.writeFileSync(productsPath, JSON.stringify(prods, null, 2), 'utf8');
-      } else if (payload?.type === 'party' || type === 'party') {
-        let parts = fs.existsSync(partiesPath) ? JSON.parse(fs.readFileSync(partiesPath, 'utf8') || '[]') : [];
+        safeWriteJsonFile(productsPath, prods);
+      } else if (recType === 'party' && payload?.id !== undefined) {
+        let parts = safeReadJsonFile(partiesPath, []);
+        if (!Array.isArray(parts)) parts = [];
         parts = parts.filter(p => p && p.id !== payload.id);
-        fs.writeFileSync(partiesPath, JSON.stringify(parts, null, 2), 'utf8');
+        safeWriteJsonFile(partiesPath, parts);
       }
     }
     // Broadcast mutation to all other connected clients immediately
@@ -1309,8 +1424,35 @@ app.post('/api/sync/push', (req, res) => {
   }
 });
 
+// Block sensitive internal files, session data, dotfiles, and server scripts before serving static assets
+const BOT_BLOCKED_EXACT = new Set([
+  'server.js', 'whatsapp-bot.js', 'electron-main.js', 'preload.js',
+  'build_icons.js', 'generate_test_bills.js', 'test_scenarios.js',
+  'code.js', 'code.gs', 'package.json', 'package-lock.json',
+  'supabase_schema.sql', 'security_setup.md', 'deployment_guide.md',
+  'readme.md', 'dockerfile', 'procfile', 'railway.toml', 'render.yaml',
+  'netlify.toml', 'vercel.json', '_redirects'
+]);
+const BOT_BLOCKED_EXTS = ['.gs', '.bat', '.vbs', '.sql', '.md', '.toml', '.yaml', '.yml', '.log'];
+app.use((req, res, next) => {
+  let reqPath = String(req.path || '/');
+  try { reqPath = decodeURIComponent(reqPath); } catch (e) { return res.status(400).send('Bad Request'); }
+  const segments = reqPath.split('/').filter(Boolean);
+  const baseLower = (segments[segments.length - 1] || '').toLowerCase();
+  const topLower = (segments[0] || '').toLowerCase();
+  if (
+    segments.some(s => s.startsWith('.') || s === '..') ||
+    ['data', 'node_modules', 'backend', 'scratch', 'dist', 'build'].includes(topLower) ||
+    BOT_BLOCKED_EXACT.has(baseLower) ||
+    BOT_BLOCKED_EXTS.some(ext => baseLower.endsWith(ext))
+  ) {
+    return res.status(403).send('Forbidden');
+  }
+  next();
+});
+
 // Serve full billing application (with built-in WhatsApp QR scanner modal)
-app.use(express.static(__dirname));
+app.use(express.static(__dirname, { dotfiles: 'deny' }));
 
 // Standalone companion card
 app.get('/companion', (req, res) => {
@@ -1488,12 +1630,20 @@ function publishShutdownStatus() {
 }
 
 async function cleanupOnExit() {
+  isShuttingDown = true;
+  if (mqttReconnectTimer) { clearTimeout(mqttReconnectTimer); mqttReconnectTimer = null; }
+  if (global.authReadyCheck) { clearInterval(global.authReadyCheck); global.authReadyCheck = null; }
+  if (global.waHeartbeatInterval) { clearInterval(global.waHeartbeatInterval); global.waHeartbeatInterval = null; }
   publishShutdownStatus();
+  if (mqttBridgeClient) {
+    try { mqttBridgeClient.end(true); } catch (e) {}
+    mqttBridgeClient = null;
+  }
   if (client) {
     try {
       if (client.pupBrowser) {
         const proc = client.pupBrowser.process();
-        if (proc?.pid) {
+        if (Number.isInteger(proc?.pid)) {
           try {
             if (process.platform === 'win32') {
               const { execSync } = require('child_process');
@@ -1509,6 +1659,7 @@ async function cleanupOnExit() {
     try { await client.destroy().catch(() => {}); } catch(e){}
     client = null;
   }
+  try { server.close(); } catch (e) {}
   cleanChromiumLocks(authPath);
 }
 

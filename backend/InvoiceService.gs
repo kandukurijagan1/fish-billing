@@ -135,7 +135,7 @@ function processSaveInvoice(invoiceData, user, ss) {
 
     // 8. Invalidate High-Speed Cache Bundle
     try {
-      CacheService.getScriptCache().remove("cache_sync_bundle");
+      clearDatabaseCache();
     } catch (e) {}
 
     // 9. Audit Logging
@@ -197,7 +197,7 @@ function processDeleteRecord(type, id, user, ss) {
       deleteInvoiceFromSheet(targetNo, ss);
       deleteInvoiceFromSheet(id, ss);
 
-      try { CacheService.getScriptCache().remove("cache_sync_bundle"); } catch (e) {}
+      try { clearDatabaseCache(); } catch (e) {}
 
       appendAuditLog("DELETE_INVOICE", user || "Admin", id, "SUCCESS", "Invoice deleted and inventory stock restored", ss);
       return { ok: true, deletedId: id, type: "invoice" };
@@ -206,7 +206,7 @@ function processDeleteRecord(type, id, user, ss) {
       var inventory = readInventoryFromSheet(ss);
       var filtered = inventory.filter(function(p) { return p.id !== id; });
       writeInventoryToSheet(filtered, ss);
-      try { CacheService.getScriptCache().remove("cache_sync_bundle"); } catch (e) {}
+      try { clearDatabaseCache(); } catch (e) {}
       appendAuditLog("DELETE_PRODUCT", user || "Admin", id, "SUCCESS", "Product removed from inventory", ss);
       return { ok: true, deletedId: id, type: "product" };
 
@@ -214,7 +214,7 @@ function processDeleteRecord(type, id, user, ss) {
       var customers = readCustomersFromSheet(ss);
       var filteredC = customers.filter(function(c) { return c.id !== id; });
       writeCustomersToSheet(filteredC, ss);
-      try { CacheService.getScriptCache().remove("cache_sync_bundle"); } catch (e) {}
+      try { clearDatabaseCache(); } catch (e) {}
       appendAuditLog("DELETE_CUSTOMER", user || "Admin", id, "SUCCESS", "Customer removed from parties database", ss);
       return { ok: true, deletedId: id, type: "party" };
     }

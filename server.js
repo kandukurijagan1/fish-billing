@@ -5,6 +5,7 @@ const net = require('net');
 const { spawn, execSync } = require('child_process');
 
 const PORT = process.env.PORT || 5000;
+const BOT_PORT = Number(process.env.BOT_PORT || 3001);
 let botProcess = null;
 let isStartingBot = false;
 let lastBotStartTime = 0;
@@ -27,7 +28,16 @@ const mimeTypes = {
 };
 
 const server = http.createServer((req, res) => {
-  let reqPath = req.url.split('?')[0];
+  const reqUrl = String(req.url || '/');
+  let reqPath = reqUrl.split('?')[0];
+
+  try {
+    reqPath = decodeURIComponent(reqPath);
+  } catch (e) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('400 Bad Request: Malformed URL encoding');
+    return;
+  }
 
   const reqOrigin = req.headers.origin || '';
   let originHost = '';
@@ -37,18 +47,20 @@ const server = http.createServer((req, res) => {
     'kandukurijagan1.github.io', 'localhost', '127.0.0.1'
   ].includes(originHost);
   const safeCorsOrigin = isTrustedOrigin ? (reqOrigin || '*') : 'https://aaryanaqua.netlify.app';
+  const isBotActive = !!(botProcess && botProcess.exitCode === null && !botProcess.killed);
 
   // Cloud Health Check endpoint (for Render, Railway, Fly.io, Kubernetes, Docker)
   if (reqPath === '/health' || reqPath === '/api/health') {
     res.writeHead(200, {
       'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': safeCorsOrigin
+      'Access-Control-Allow-Origin': safeCorsOrigin,
+      'Vary': 'Origin'
     });
     res.end(JSON.stringify({
       status: 'healthy',
       app: 'Aaryan Aqua Needs Enterprise Cloud Billing',
       timestamp: new Date().toISOString(),
-      botActive: !!(botProcess && !botProcess.killed)
+      botActive: isBotActive
     }));
     return;
   }
@@ -58,13 +70,14 @@ const server = http.createServer((req, res) => {
     autoStartWhatsAppBot();
     res.writeHead(200, {
       'Content-Type': 'application/json',
-      'Access-Control-Allow-Origin': safeCorsOrigin
+      'Access-Control-Allow-Origin': safeCorsOrigin,
+      'Vary': 'Origin'
     });
-    res.end(JSON.stringify({ ok: true, active: !!botProcess }));
+    res.end(JSON.stringify({ ok: true, active: isBotActive }));
     return;
   }
 
-  // Cloud Reverse-Proxy: transparently forward WhatsApp API, sync streams, and dashboard to port 3001
+  // Cloud Reverse-Proxy: transparently forward WhatsApp API, sync streams, and dashboard to BOT_PORT
   if (
     reqPath.startsWith('/api/whatsapp/') ||
     reqPath === '/api/whatsapp' ||
@@ -76,33 +89,50 @@ const server = http.createServer((req, res) => {
     autoStartWhatsAppBot();
 
     const proxyHeaders = Object.assign({}, req.headers, {
-      host: '127.0.0.1:3001',
+      host: `127.0.0.1:${BOT_PORT}`,
       'x-forwarded-for': req.socket.remoteAddress || '',
       'x-forwarded-proto': req.headers['x-forwarded-proto'] || 'http'
     });
 
     const proxyReq = http.request({
       hostname: '127.0.0.1',
-      port: 3001,
-      path: req.url,
+      port: BOT_PORT,
+      path: reqUrl,
       method: req.method,
-      headers: proxyHeaders
+      headers: proxyHeaders,
+      timeout: 30000
     }, (proxyRes) => {
-      res.writeHead(proxyRes.statusCode, proxyRes.headers);
+      if (!res.headersSent) {
+        res.writeHead(proxyRes.statusCode, proxyRes.headers);
+      }
       proxyRes.pipe(res);
     });
 
-    proxyReq.on('error', (err) => {
-      res.writeHead(502, {
-        'Content-Type': 'application/json',
-        'Access-Control-Allow-Origin': '*'
-      });
-      res.end(JSON.stringify({
-        ok: false,
-        status: 'OFFLINE',
-        error: 'bot_connecting',
-        message: 'WhatsApp Bot Companion is initializing. Please retry in a few seconds.'
-      }));
+    proxyReq.on('timeout', () => {
+      proxyReq.destroy(new Error('Upstream timeout'));
+    });
+
+    proxyReq.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(502, {
+          'Content-Type': 'application/json',
+          'Access-Control-Allow-Origin': safeCorsOrigin,
+          'Vary': 'Origin'
+        });
+        res.end(JSON.stringify({
+          ok: false,
+          status: 'OFFLINE',
+          error: 'bot_connecting',
+          message: 'WhatsApp Bot Companion is initializing. Please retry in a few seconds.'
+        }));
+      } else {
+        res.end();
+      }
+    });
+
+    req.on('error', () => proxyReq.destroy());
+    res.on('close', () => {
+      if (!res.writableEnded) proxyReq.destroy();
     });
 
     req.pipe(proxyReq);
@@ -112,7 +142,7 @@ const server = http.createServer((req, res) => {
   if (reqPath === '/' || reqPath === '') reqPath = '/index.html';
 
   // Security: Prevent path traversal and unauthorized local file access (CWE-22)
-  if (reqPath.includes('..') || reqPath.includes('\0')) {
+  if (reqPath.includes('..') || reqPath.includes('\0') || reqPath.includes('\\')) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('400 Bad Request: Invalid path characters');
     return;
@@ -122,17 +152,42 @@ const server = http.createServer((req, res) => {
   const normalizedPath = path.normalize(reqPath).replace(/^(\.\.[\/\\])+/, '');
   const resolvedPath = path.resolve(safeBaseDir, '.' + path.sep + normalizedPath);
 
-  // Enforce root containment boundary
-  if (!resolvedPath.startsWith(safeBaseDir)) {
+  // Enforce strict root containment boundary (append path.sep to prevent sibling-prefix bypass)
+  if (!resolvedPath.startsWith(safeBaseDir + path.sep)) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('403 Forbidden: Access denied');
     return;
   }
 
-  // Block access to sensitive dotfiles, environment files, and internal session folders
+  // Block access to dotfiles, internal directories, backend code, and server scripts
   const relPath = path.relative(safeBaseDir, resolvedPath);
+  const relLower = relPath.toLowerCase();
   const baseName = path.basename(resolvedPath);
-  if (baseName.startsWith('.') || relPath.startsWith('.env') || relPath.startsWith('.git') || relPath.startsWith('data' + path.sep) || relPath.startsWith('node_modules' + path.sep)) {
+  const baseLower = baseName.toLowerCase();
+  const blockedExactFiles = new Set([
+    'server.js', 'whatsapp-bot.js', 'electron-main.js', 'preload.js',
+    'build_icons.js', 'generate_test_bills.js', 'test_scenarios.js',
+    'code.js', 'code.gs', 'package.json', 'package-lock.json',
+    'supabase_schema.sql', 'security_setup.md', 'deployment_guide.md',
+    'readme.md', 'dockerfile', 'procfile', 'railway.toml', 'render.yaml',
+    'netlify.toml', 'vercel.json', '_redirects'
+  ]);
+  const blockedExtensions = ['.gs', '.bat', '.vbs', '.sql', '.md', '.toml', '.yaml', '.yml', '.log'];
+  const isBlockedDir = (
+    relLower.startsWith('data' + path.sep) ||
+    relLower.startsWith('node_modules' + path.sep) ||
+    relLower.startsWith('backend' + path.sep) ||
+    relLower.startsWith('scratch' + path.sep) ||
+    relLower.startsWith('dist' + path.sep) ||
+    relLower.startsWith('build' + path.sep)
+  );
+  if (
+    baseName.startsWith('.') ||
+    relPath.split(path.sep).some(seg => seg.startsWith('.')) ||
+    isBlockedDir ||
+    blockedExactFiles.has(baseLower) ||
+    blockedExtensions.some(ext => baseLower.endsWith(ext))
+  ) {
     res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('403 Forbidden: Protected file');
     return;
@@ -191,11 +246,21 @@ function autoStartWhatsAppBot() {
     isStartingBot = true;
     lastBotStartTime = Date.now();
 
-    console.log('🚀 Auto-starting WhatsApp Bot Companion on port 3001 in background...');
-    botProcess = spawn('node', ['whatsapp-bot.js'], {
+    console.log(`🚀 Auto-starting WhatsApp Bot Companion on port ${BOT_PORT} in background...`);
+    botProcess = spawn(process.execPath || 'node', ['whatsapp-bot.js'], {
       cwd: __dirname,
-      env: Object.assign({}, process.env, { NO_AUTO_OPEN: 'true', DAEMON: 'true' }),
+      env: Object.assign({}, process.env, {
+        PORT: String(BOT_PORT),
+        NO_AUTO_OPEN: 'true',
+        DAEMON: 'true'
+      }),
       stdio: 'inherit'
+    });
+
+    botProcess.on('error', (err) => {
+      console.error('❌ Failed to spawn WhatsApp Bot Companion:', err.message);
+      botProcess = null;
+      isStartingBot = false;
     });
 
     botProcess.on('exit', (code) => {
@@ -204,22 +269,22 @@ function autoStartWhatsAppBot() {
       isStartingBot = false;
     });
 
-    // Guard window: keep isStartingBot true for 12 seconds so bot can finish boot & bind 3001
+    // Guard window: keep isStartingBot true for 12 seconds so bot can finish boot & bind BOT_PORT
     setTimeout(() => {
       isStartingBot = false;
     }, 12000);
   });
 
-  sock.connect(3001, '127.0.0.1');
+  sock.connect(BOT_PORT, '127.0.0.1');
 }
 
-// Keep-Alive Watchdog: Check port 3001 every 10 seconds.
+// Keep-Alive Watchdog: Check bot port every 10 seconds.
 setInterval(() => {
   autoStartWhatsAppBot();
 }, 10000);
 
 function cleanup() {
-  if (botProcess && botProcess.pid) {
+  if (botProcess && Number.isInteger(botProcess.pid)) {
     try {
       if (process.platform === 'win32') {
         execSync(`taskkill /F /T /PID ${botProcess.pid}`, { stdio: 'ignore' });

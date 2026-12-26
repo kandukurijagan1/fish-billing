@@ -11,7 +11,7 @@
 # Google Apps Script Cloud Backup Proxy (Eliminates all browser CORS and redirect blocks)
 [[redirects]]
   from = "/api/gas-backup"
-  to = "https://script.google.com/macros/s/AKfycbwXIi4FIu9Z_eqJ-w0cX9lKc-ilS7TF23sqVRlykTsFE1C7pFD-PJJtxe3MuKGCCRMYXw/exec"
+  to = "https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec"
   status = 200
   force = true
 

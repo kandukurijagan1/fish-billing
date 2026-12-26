@@ -62,10 +62,11 @@
   function calculatePaymentSummary(grandTotal, paymentStatus, paidAmount, balancePaid) {
     let resolvedPaidAmount = 0;
     let resolvedBalancePaid = 0;
+    const statusNorm = String(paymentStatus || '').trim().toLowerCase();
 
-    if (paymentStatus === 'Paid') {
+    if (statusNorm === 'paid') {
       resolvedPaidAmount = grandTotal;
-    } else if (paymentStatus === 'Partial') {
+    } else if (statusNorm === 'partial') {
       resolvedPaidAmount = parseFloat(paidAmount) || 0;
       resolvedBalancePaid = parseFloat(balancePaid) || 0;
     }
@@ -412,7 +413,7 @@
       const match = authorizedUsers.find(u => {
         const uEmail = String(u.email || "").toLowerCase().trim();
         const uPass = String(u.password || "").trim();
-        return (uEmail === normUser || normUser === "") && uPass && uPass === pass;
+        return normUser !== "" && uEmail === normUser && uPass && uPass === pass;
       });
       if (match && String(match.status || "active").toLowerCase() === "active") {
         return { valid: true, role: match.role || "operator", name: match.name || match.email.split("@")[0], email: match.email };
@@ -434,10 +435,12 @@
   }
 
   function validateGoogleOAuthRedirectUri(origin = "") {
-    const norm = String(origin || "").toLowerCase().trim();
-    if (norm.includes("localhost") || norm.includes("127.0.0.1")) {
-      return "http://localhost:3000";
-    }
+    try {
+      const parsed = new URL(String(origin || "").trim());
+      if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") {
+        return "http://localhost:3000";
+      }
+    } catch (e) {}
     return "https://aaryanaqua.netlify.app/";
   }
 
@@ -471,15 +474,21 @@
 
     (invoices || []).forEach(inv => {
       if (!inv) return;
-      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || String(inv.invoiceNo || "").startsWith("EST-"));
+      const normInvNo = String(inv.invoiceNo || "").replace(/^#/, "").trim().toUpperCase();
+      const isEst = Boolean(inv.isEstimate || inv.details?.isEstimate || normInvNo.startsWith("EST-"));
       if (isEst) {
         estCount++;
         return;
       }
       gstCount++;
-      const tot = parseFloat(inv.total || inv.details?.total || 0) || 0;
-      const paid = parseFloat(inv.paidAmount || (inv.payment && inv.payment.paidAmount) || tot) || 0;
-      const bal = parseFloat(inv.balanceDue || (inv.payment && inv.payment.balanceDue) || 0) || 0;
+      const tot = parseFloat(inv.total !== undefined ? inv.total : (inv.details?.total || 0)) || 0;
+      const summary = getInvoicePaidAndBalance(inv);
+      let paid = summary.paid;
+      let bal = summary.balance;
+      if (inv.payment && inv.payment.paidAmount !== undefined && inv.paidAmount === undefined && inv.details?.paidAmount === undefined) {
+        paid = parseFloat(inv.payment.paidAmount) || 0;
+        bal = inv.payment.balanceDue !== undefined ? (parseFloat(inv.payment.balanceDue) || 0) : Math.max(0, roundToTwo(tot - paid));
+      }
 
       totalRevenue += tot;
       totalCollected += paid;

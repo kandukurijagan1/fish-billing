@@ -38,7 +38,8 @@ if (process.platform === 'win32') {
     }
   `;
   try {
-    execSync(`powershell -NoProfile -ExecutionPolicy Bypass -Command "${psScript}"`, { stdio: 'inherit' });
+    const encoded = Buffer.from(psScript, 'utf16le').toString('base64');
+    execSync(`powershell -NoProfile -ExecutionPolicy Bypass -EncodedCommand ${encoded}`, { stdio: 'inherit' });
   } catch (e) {
     console.warn('Icon script notice:', e.message);
   }

@@ -48,11 +48,18 @@ function handleApiGet(e) {
     })).setMimeType(ContentService.MimeType.JSON);
   }
 
-  // 1.5 Direct Google Auth Bridge
+  // 1.5 Direct Google Auth Bridge (strict allowlist + HTML/JS escaping + trusted postMessage origin)
   if (action === "google_auth_bridge") {
-    var email = (e && e.parameter && e.parameter.email) ? String(e.parameter.email).trim().toLowerCase() : "kandukurijagan99@gmail.com";
-    var html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Sign in with Google - Aaryan Aqua Needs</title><style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:80vh;background:#f8fafc;color:#1e293b}.card{background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:32px 24px;max-width:380px;width:100%;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,0.08)}.user-pill{display:inline-flex;align-items:center;gap:12px;padding:8px 14px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:24px;margin:18px 0;text-align:left}.avatar{width:34px;height:34px;border-radius:50%;background:#0284c7;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700}.btn{background:#1a73e8;color:#fff;border:none;border-radius:6px;padding:12px 24px;font-size:14.5px;font-weight:700;cursor:pointer;width:100%;box-shadow:0 2px 6px rgba(26,115,232,0.3);transition:background 0.2s}.btn:hover{background:#1557b0}</style></head><body><div class='card'><svg width='36' height='36' viewBox='0 0 48 48'><path fill='#EA4335' d='M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z'/><path fill='#4285F4' d='M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z'/><path fill='#FBBC05' d='M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z'/><path fill='#34A853' d='M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z'/></svg><h2 style='margin:12px 0 4px 0;font-size:19px;color:#0f172a;'>Sign in with Google</h2><p style='margin:0 0 14px 0;font-size:13px;color:#64748b;'>to continue to <strong>Aaryan Aqua Needs</strong></p><div class='user-pill'><div class='avatar'>J</div><div><div style='font-size:13.5px;font-weight:700;color:#0f172a;'>Jagan</div><div style='font-size:12px;color:#475569;'>" + email + "</div></div></div><p style='font-size:12px;color:#64748b;margin:0 0 20px 0;'>Authenticating your authorized Google identity...</p><button class='btn' onclick='doAuthorize()'>Authorize & Open System</button></div><script>function doAuthorize(){try{if(window.opener){window.opener.postMessage({type:'GOOGLE_AUTH_SUCCESS',email:'" + email + "'},'*');}}catch(e){}window.close();}setTimeout(doAuthorize,900);</script></body></html>";
-    return HtmlService.createHtmlOutput(html).setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL);
+    var email = (e && e.parameter && e.parameter.email) ? String(e.parameter.email).trim().toLowerCase() : "";
+    var bridgeUser = email ? findAuthorizedUser(email) : null;
+    if (!email || !bridgeUser) {
+      return HtmlService.createHtmlOutput("<!DOCTYPE html><html><body style='font-family:sans-serif;padding:32px;text-align:center'><h2>Unauthorized Email</h2><p>This email address is not authorized to access this system.</p></body></html>");
+    }
+    var safeEmailHtml = escapeHtmlGs(bridgeUser.email);
+    var safeEmailJson = JSON.stringify(bridgeUser.email);
+    var safeInitialHtml = escapeHtmlGs(bridgeUser.email.charAt(0).toUpperCase());
+    var html = "<!DOCTYPE html><html><head><meta charset='UTF-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Sign in with Google - Aaryan Aqua Needs</title><style>body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:80vh;background:#f8fafc;color:#1e293b}.card{background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;padding:32px 24px;max-width:380px;width:100%;text-align:center;box-shadow:0 4px 16px rgba(0,0,0,0.08)}.user-pill{display:inline-flex;align-items:center;gap:12px;padding:8px 14px;background:#f1f5f9;border:1px solid #cbd5e1;border-radius:24px;margin:18px 0;text-align:left}.avatar{width:34px;height:34px;border-radius:50%;background:#0284c7;color:#fff;display:flex;align-items:center;justify-content:center;font-weight:700}.btn{background:#1a73e8;color:#fff;border:none;border-radius:6px;padding:12px 24px;font-size:14.5px;font-weight:700;cursor:pointer;width:100%;box-shadow:0 2px 6px rgba(26,115,232,0.3);transition:background 0.2s}.btn:hover{background:#1557b0}</style></head><body><div class='card'><svg width='36' height='36' viewBox='0 0 48 48'><path fill='#EA4335' d='M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z'/><path fill='#4285F4' d='M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z'/><path fill='#FBBC05' d='M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z'/><path fill='#34A853' d='M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z'/></svg><h2 style='margin:12px 0 4px 0;font-size:19px;color:#0f172a;'>Sign in with Google</h2><p style='margin:0 0 14px 0;font-size:13px;color:#64748b;'>to continue to <strong>Aaryan Aqua Needs</strong></p><div class='user-pill'><div class='avatar'>" + safeInitialHtml + "</div><div><div style='font-size:13.5px;font-weight:700;color:#0f172a;'>Authorized User</div><div style='font-size:12px;color:#475569;'>" + safeEmailHtml + "</div></div></div><p style='font-size:12px;color:#64748b;margin:0 0 20px 0;'>Authenticating your authorized Google identity...</p><button class='btn' onclick='doAuthorize()'>Authorize &amp; Open System</button></div><script>function doAuthorize(){try{if(window.opener){var origins=['https://kandukurijagan1.github.io','https://aaryanaqua.netlify.app','https://aaryan-aqua-billing.netlify.app','http://localhost:3000','http://localhost:5000'];for(var i=0;i<origins.length;i++){window.opener.postMessage({type:'GOOGLE_AUTH_SUCCESS',email:" + safeEmailJson + "},origins[i]);}}}catch(e){}window.close();}setTimeout(doAuthorize,900);</script></body></html>";
+    return HtmlService.createHtmlOutput(html).setXFrameOptionsMode(HtmlService.XFrameOptionsMode.DEFAULT);
   }
 
   // 2. Authoritative Sync / Pull — Fast RAM Cache & Delta Validation
@@ -166,7 +173,7 @@ function handleApiPost(e) {
                     "  <h2 style='color: #0284c7; margin: 0;'>Aaryan Aqua Needs</h2>" +
                     "  <p style='color: #64748b; font-size: 13px; margin: 4px 0 0 0;'>GST Billing & Aquaculture Management</p>" +
                     "</div>" +
-                    "<p>Hello Jagan,</p>" +
+                    "<p>Hello,</p>" +
                     "<p>You requested direct mail access. Click the button below to <strong>instantly open and unlock</strong> the billing system without entering a password:</p>" +
                     "<div style='text-align: center; margin: 24px 0;'>" +
                     "  <a href='" + directLoginLink + "' style='background: #0284c7; color: #ffffff; padding: 14px 28px; text-decoration: none; font-size: 15px; font-weight: bold; border-radius: 8px; display: inline-block; box-shadow: 0 4px 12px rgba(2,132,199,0.3);'>🔓 Open Billing System Directly</a>" +
@@ -196,10 +203,14 @@ function handleApiPost(e) {
           error: "This email is not authorized to access the billing system."
         })).setMimeType(ContentService.MimeType.JSON);
       }
+      if (!allowOtpVerifyAttempt(targetEmail)) {
+        return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Too many failed verification attempts. Request a new code in 15 minutes." })).setMimeType(ContentService.MimeType.JSON);
+      }
       var storedOtp = PropertiesService.getScriptProperties().getProperty("AUTH_OTP_" + targetEmail);
       var expStr = PropertiesService.getScriptProperties().getProperty("AUTH_OTP_EXP_" + targetEmail);
       var expTime = expStr ? parseInt(expStr, 10) : 0;
-      if (storedOtp && enteredCode === storedOtp && Date.now() < expTime) {
+      if (storedOtp && constantTimeEquals(enteredCode, storedOtp) && Date.now() < expTime) {
+        clearOtpVerifyFailures(targetEmail);
         try {
           PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_" + targetEmail);
           PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_EXP_" + targetEmail);
@@ -210,6 +221,7 @@ function handleApiPost(e) {
         } catch (_) {}
         return ContentService.createTextOutput(JSON.stringify({ ok: true, verified: true, role: verifiedUser.role, email: verifiedUser.email })).setMimeType(ContentService.MimeType.JSON);
       } else {
+        recordOtpVerifyFailure(targetEmail);
         return ContentService.createTextOutput(JSON.stringify({ ok: false, error: "Invalid or expired security code." })).setMimeType(ContentService.MimeType.JSON);
       }
     }
@@ -302,7 +314,7 @@ function handleApiPost(e) {
           }
         }
       }
-      appendAuditLog("UPLOAD_PDF", user, uploadRes.invoiceNo || "—", uploadRes.ok ? "SUCCESS" : "FAILED", uploadRes.safeFilename || "Invoice PDF", ss);
+      appendAuditLog("UPLOAD_PDF", user, uploadRes.invoiceNo || "—", uploadRes.ok ? "SUCCESS" : "FAILED", uploadRes.filename || "Invoice PDF", ss);
       return ContentService.createTextOutput(JSON.stringify(uploadRes)).setMimeType(ContentService.MimeType.JSON);
     }
 

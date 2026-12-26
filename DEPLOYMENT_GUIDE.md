@@ -79,8 +79,8 @@ Railway supports 1-click Dockerfile deployments with instant zero-configuration 
 4. Railway automatically detects [`Dockerfile`](file:///c:/Users/ADMIN/Documents/fish%20billing/Dockerfile) and [`railway.toml`](file:///c:/Users/ADMIN/Documents/fish%20billing/railway.toml).
 5. In project settings, add a **Volume** mounted at `/app/data` to persist your WhatsApp session.
 6. Add Environment Variables:
-   - `SUPABASE_URL`: `https://tfncblvaaemkbtvqnpdn.supabase.co`
-   - `SUPABASE_ANON_KEY`: `sb_publishable_D7LL7bdXwN1kEUeV3JEygQ_AdM_366s`
+   - `SUPABASE_URL`: `https://ynlkftlvksptaxtpmhkg.supabase.co`
+   - `SUPABASE_ANON_KEY`: `sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A`
 7. Click **Generate Domain** to get your live HTTPS URL.
 
 ---
@@ -112,7 +112,7 @@ Open `http://your-server-ip:5000` in your browser.
 ## 🗄️ Supabase PostgreSQL Cloud Setup
 
 Your Supabase project is already configured and operational at:
-- **Project URL:** `https://tfncblvaaemkbtvqnpdn.supabase.co`
+- **Project URL:** `https://ynlkftlvksptaxtpmhkg.supabase.co`
 - **Schema File:** [`supabase_schema.sql`](file:///c:/Users/ADMIN/Documents/fish%20billing/supabase_schema.sql)
 
 If you ever create a new Supabase project:

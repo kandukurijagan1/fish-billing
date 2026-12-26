@@ -66,6 +66,9 @@ jobs:
       - name: Install dependencies
         run: npm install
 
+      - name: Generate Windows Icon (.ico)
+        run: npm run build:icons
+
       - name: Build Windows Executables
         run: npx electron-builder --win nsis portable
         env:

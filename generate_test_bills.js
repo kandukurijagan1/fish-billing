@@ -15,8 +15,8 @@ const fs = require('fs');
 const path = require('path');
 const { createClient } = require('@supabase/supabase-js');
 
-const SUPABASE_URL = 'https://tfncblvaaemkbtvqnpdn.supabase.co';
-const SUPABASE_KEY = 'sb_publishable_D7LL7bdXwN1kEUeV3JEygQ_AdM_366s';
+const SUPABASE_URL = process.env.SUPABASE_URL || 'https://ynlkftlvksptaxtpmhkg.supabase.co';
+const SUPABASE_KEY = process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_ANON_KEY || 'sb_publishable_4NnvQnptdby5M2ybxx13bw_-467TZ6A';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 
 const CUSTOMERS = [

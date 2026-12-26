@@ -1,6 +1,34 @@
 const { app, BrowserWindow, Menu, shell, ipcMain } = require('electron');
 const path = require('path');
 const fs = require('fs');
+const crypto = require('crypto');
+
+const ALLOWED_OAUTH_REDIRECTS = [
+  'https://kandukurijagan1.github.io/fish-billing/',
+  'https://aaryanaqua.netlify.app/',
+  'http://localhost:3000'
+];
+
+function isGoogleAccountsUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' && parsed.hostname === 'accounts.google.com';
+  } catch (e) {
+    return false;
+  }
+}
+
+function isAllowedOAuthRedirectUrl(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    return ALLOWED_OAUTH_REDIRECTS.some((allowed) => {
+      const a = new URL(allowed);
+      return parsed.origin === a.origin && parsed.pathname.startsWith(a.pathname);
+    });
+  } catch (e) {
+    return false;
+  }
+}
 
 // Hardware Acceleration & Chromium GPU Performance Switches
 app.commandLine.appendSwitch('enable-gpu-rasterization');
@@ -15,6 +43,7 @@ if (!gotTheLock) {
 }
 
 let mainWindow = null;
+let didInitialLock = false;
 
 // Window state preservation helper
 function getWindowStatePath() {
@@ -32,7 +61,7 @@ function loadWindowState() {
 }
 
 function saveWindowState() {
-  if (!mainWindow) return;
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isMinimized()) return;
   try {
     const isMaximized = mainWindow.isMaximized();
     const bounds = mainWindow.getBounds();
@@ -64,7 +93,6 @@ function createWindow() {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
-      enableRemoteModule: false,
       preload: path.join(__dirname, 'preload.js')
     }
   });
@@ -76,8 +104,10 @@ function createWindow() {
   // Load the application
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
 
-  // v421: Force lock screen on every Electron launch — clear any stale session tokens
+  // v421: Force lock screen once on initial Electron launch (do not lock out mid-session reloads)
   mainWindow.webContents.on('did-finish-load', () => {
+    if (didInitialLock) return;
+    didInitialLock = true;
     mainWindow.webContents.executeJavaScript(`
       try {
         sessionStorage.removeItem('session_authenticated');
@@ -92,7 +122,7 @@ function createWindow() {
 
   // Open external links safely in user's default browser (allow Google OAuth child window)
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.includes('accounts.google.com')) {
+    if (isGoogleAccountsUrl(url)) {
       return {
         action: 'allow',
         overrideBrowserWindowOptions: {
@@ -120,18 +150,18 @@ function createWindow() {
   mainWindow.webContents.on('did-create-window', (childWindow) => {
     childWindow.webContents.setUserAgent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36");
     childWindow.webContents.on('will-redirect', (e, redirectUrl) => {
-      if (redirectUrl && redirectUrl.includes('access_token=')) {
+      if (redirectUrl && isAllowedOAuthRedirectUrl(redirectUrl) && redirectUrl.includes('access_token=')) {
         try {
           const hashPart = redirectUrl.split('#')[1] || '';
           const params = new URLSearchParams(hashPart);
           const token = params.get('access_token');
-          if (token && mainWindow) {
+          if (token && mainWindow && !mainWindow.isDestroyed()) {
             mainWindow.webContents.executeJavaScript(`
               if (typeof window.handleGoogleOAuthAccessToken === 'function') {
                 window.handleGoogleOAuthAccessToken(${JSON.stringify(token)});
               }
             `).catch(() => {});
-            setTimeout(() => { try { childWindow.close(); } catch(_) {} }, 100);
+            setTimeout(() => { try { if (!childWindow.isDestroyed()) childWindow.close(); } catch(_) {} }, 100);
           }
         } catch (err) {}
       }
@@ -195,7 +225,9 @@ function createMenu() {
           label: 'Save Active Invoice',
           accelerator: 'CmdOrCtrl+S',
           click: () => {
-            if (mainWindow) mainWindow.webContents.executeJavaScript(`if (typeof handleSaveInvoice === 'function') handleSaveInvoice('save_only');`);
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.executeJavaScript(`if (typeof window.saveCurrentInvoiceRecord === 'function') window.saveCurrentInvoiceRecord('save_only');`);
+            }
           }
         },
         {
@@ -228,9 +260,9 @@ function createMenu() {
         { role: 'forceReload' },
         {
           label: 'Sync Database Now',
-          accelerator: 'CmdOrCtrl+R',
+          accelerator: 'F5',
           click: () => {
-            if (mainWindow) mainWindow.webContents.executeJavaScript(`if (typeof triggerDatabaseSync === 'function') triggerDatabaseSync(true);`);
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.executeJavaScript(`if (typeof triggerDatabaseSync === 'function') triggerDatabaseSync(true);`);
           }
         },
         { type: 'separator' },
@@ -298,13 +330,16 @@ try {
 } catch (e) {}
 
 function validateIpcSender(event) {
-  if (!mainWindow || !event || !event.sender) return false;
-  return event.sender.id === mainWindow.webContents.id;
+  if (!mainWindow || mainWindow.isDestroyed() || !event || !event.sender) return false;
+  if (event.sender.id !== mainWindow.webContents.id) return false;
+  if (event.senderFrame && event.senderFrame !== mainWindow.webContents.mainFrame) return false;
+  return true;
 }
 
-ipcMain.handle('fast-save-cache', async (event, { key, data }) => {
+ipcMain.handle('fast-save-cache', async (event, payload) => {
   if (!validateIpcSender(event)) return { ok: false, error: 'Unauthorized IPC sender' };
   try {
+    const { key, data } = (payload && typeof payload === 'object') ? payload : {};
     const safeKey = String(key || 'cache').replace(/[^a-zA-Z0-9_-]/g, '_');
     const filePath = path.join(cacheDir, `${safeKey}.json`);
     const payloadStr = JSON.stringify(data || {});
@@ -316,9 +351,10 @@ ipcMain.handle('fast-save-cache', async (event, { key, data }) => {
   }
 });
 
-ipcMain.handle('fast-read-cache', async (event, { key }) => {
+ipcMain.handle('fast-read-cache', async (event, payload) => {
   if (!validateIpcSender(event)) return { ok: false, error: 'Unauthorized IPC sender' };
   try {
+    const { key } = (payload && typeof payload === 'object') ? payload : {};
     const safeKey = String(key || 'cache').replace(/[^a-zA-Z0-9_-]/g, '_');
     const filePath = path.join(cacheDir, `${safeKey}.json`);
     if (fs.existsSync(filePath)) {
@@ -364,14 +400,15 @@ ipcMain.on('print-invoice', (event, options) => {
 
 ipcMain.handle('print-to-pdf', async (event, options) => {
   if (!validateIpcSender(event)) return { ok: false, error: 'Unauthorized IPC sender' };
-  if (!mainWindow) return { ok: false, error: 'No active window' };
+  if (!mainWindow || mainWindow.isDestroyed()) return { ok: false, error: 'No active window' };
   try {
-    const pdfData = await mainWindow.webContents.printToPDF({
+    const pdfOptions = {
       pageSize: 'A4',
       printBackground: true,
-      marginsType: 0,
-      ...(options || {})
-    });
+      margins: { marginType: 'default' },
+      ...(options && typeof options === 'object' ? options : {})
+    };
+    const pdfData = await mainWindow.webContents.printToPDF(pdfOptions);
     return { ok: true, data: pdfData.toString('base64') };
   } catch (err) {
     return { ok: false, error: err.message };
@@ -379,11 +416,13 @@ ipcMain.handle('print-to-pdf', async (event, options) => {
 });
 
 ipcMain.on('open-external', (event, url) => {
-  if (!validateIpcSender(event)) return;
-  // Strict HTTPS / Mailto / Tel only (disallow plain HTTP and non-standard schemes)
-  if (url && (url.startsWith('https://') || url.startsWith('mailto:') || url.startsWith('tel:'))) {
-    shell.openExternal(url);
-  }
+  if (!validateIpcSender(event) || typeof url !== 'string') return;
+  try {
+    const parsed = new URL(url);
+    if (['https:', 'mailto:', 'tel:'].includes(parsed.protocol)) {
+      shell.openExternal(parsed.toString());
+    }
+  } catch (e) {}
 });
 
 // Native Google OAuth Modal for Desktop App
@@ -392,7 +431,8 @@ ipcMain.handle('start-google-oauth', async (event) => {
   return new Promise((resolve) => {
     const clientId = '902168382803-6gof845v72ku6k4lp4mecsgr3l1uc3s0.apps.googleusercontent.com';
     const redirectUri = 'https://kandukurijagan1.github.io/fish-billing/';
-    const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&response_type=token&scope=${encodeURIComponent('email profile openid')}&redirect_uri=${encodeURIComponent(redirectUri)}&prompt=select_account`;
+    const expectedState = crypto.randomBytes(16).toString('hex');
+    const authUrl = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&response_type=token&scope=${encodeURIComponent('email profile openid')}&redirect_uri=${encodeURIComponent(redirectUri)}&state=${encodeURIComponent(expectedState)}&prompt=select_account`;
 
     const authWin = new BrowserWindow({
       width: 520,
@@ -412,19 +452,25 @@ ipcMain.handle('start-google-oauth', async (event) => {
     let isResolved = false;
 
     function handleRedirect(url) {
-      if (!isResolved && url && url.includes('access_token=')) {
+      if (!isResolved && url && isAllowedOAuthRedirectUrl(url) && url.includes('access_token=')) {
         isResolved = true;
         try {
           const hashPart = url.split('#')[1] || url.split('?')[1] || '';
           const params = new URLSearchParams(hashPart);
+          const returnedState = params.get('state');
           const accessToken = params.get('access_token');
+          if (returnedState !== expectedState) {
+            if (!authWin.isDestroyed()) authWin.destroy();
+            resolve({ error: 'OAuth state mismatch' });
+            return;
+          }
           if (accessToken) {
-            authWin.destroy();
+            if (!authWin.isDestroyed()) authWin.destroy();
             resolve({ accessToken });
             return;
           }
         } catch (e) {
-          authWin.destroy();
+          if (!authWin.isDestroyed()) authWin.destroy();
           resolve({ error: e.message });
           return;
         }
@@ -453,27 +499,29 @@ ipcMain.handle('start-google-oauth', async (event) => {
   });
 });
 
-app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.focus();
-  }
-});
-
-app.whenReady().then(() => {
-  createMenu();
-  createWindow();
-
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
+if (gotTheLock) {
+  app.on('second-instance', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
     }
   });
-});
 
-app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') {
-    app.quit();
-  }
-});
+  app.whenReady().then(() => {
+    createMenu();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) {
+        createWindow();
+      }
+    });
+  });
+
+  app.on('window-all-closed', () => {
+    if (process.platform !== 'darwin') {
+      app.quit();
+    }
+  });
+}
 

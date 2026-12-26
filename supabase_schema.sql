@@ -69,31 +69,371 @@ create table if not exists public.settings (
 -- Indexes for performance
 create index if not exists idx_invoices_no on public.invoices (invoice_no);
 create index if not exists idx_invoices_date on public.invoices (date);
+create index if not exists idx_invoices_phone on public.invoices (phone);
+create index if not exists idx_invoices_created_at on public.invoices (created_at desc);
+create index if not exists idx_invoices_active_created on public.invoices (created_at desc) where is_deleted = false;
 create index if not exists idx_invoices_updated on public.invoices (updated_at);
 create index if not exists idx_products_updated on public.products (updated_at);
+create index if not exists idx_products_active_desc on public.products (description) where is_deleted = false;
+create index if not exists idx_customers_phone on public.customers (phone);
 create index if not exists idx_customers_updated on public.customers (updated_at);
+create index if not exists idx_customers_active_name on public.customers (name) where is_deleted = false;
 
--- Row Level Security (RLS)
+-- Ensure optional columns referenced by the adapter exist idempotently
+alter table public.products add column if not exists barcode text default '';
+alter table public.customers add column if not exists company text default '';
+alter table public.customers add column if not exists customer_type text default 'receiver';
+alter table public.customers add column if not exists city text default '';
+alter table public.customers add column if not exists state text default 'Andhra Pradesh';
+alter table public.customers add column if not exists state_code text default '37';
+
+-- Keep updated_at current on every update (SECURITY INVOKER, pinned search_path)
+create or replace function public.set_updated_at()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_invoices_updated_at on public.invoices;
+create trigger trg_invoices_updated_at before update on public.invoices
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_products_updated_at on public.products;
+create trigger trg_products_updated_at before update on public.products
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_customers_updated_at on public.customers;
+create trigger trg_customers_updated_at before update on public.customers
+  for each row execute function public.set_updated_at();
+
+drop trigger if exists trg_settings_updated_at on public.settings;
+create trigger trg_settings_updated_at before update on public.settings
+  for each row execute function public.set_updated_at();
+
+-- Row Level Security (RLS) & Authorized Staff Allowlist (Option A: Supabase Auth + RLS)
+-- Dashboard requirements:
+--   1. Authentication -> Providers -> Google: enable with your Google OAuth Client ID & Secret
+--   2. Authentication -> URL Configuration: add your Site URL & Redirect URLs
+--      (e.g. https://kandukurijagan1.github.io/fish-billing/ , https://aaryanaqua.netlify.app/ , http://localhost:3000)
+--   3. Authentication -> Settings: keep "Allow anonymous sign-ins" OFF and "Confirm email" ON
+
+create table if not exists public.authorized_users (
+  email text primary key check (email = lower(email)),
+  role text not null default 'cashier' check (role in ('super_admin', 'admin', 'cashier', 'operator', 'viewer')),
+  is_active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+-- Seed the primary store owner account (safe to re-run)
+insert into public.authorized_users (email, role, is_active)
+values ('kandukurijagan99@gmail.com', 'super_admin', true)
+on conflict (email) do nothing;
+
+alter table public.authorized_users enable row level security;
 alter table public.invoices enable row level security;
 alter table public.products enable row level security;
 alter table public.customers enable row level security;
 alter table public.settings enable row level security;
 
--- Never expose business records to the public anon key. The previous policies
--- allowed anyone who could open the web app to read, alter, or delete every
--- invoice, customer, product, and setting. Keep RLS enabled and explicitly
--- revoke anonymous access. A production sync service must use a server-side
--- service-role key or authenticated Supabase users with tenant-specific policies.
-drop policy if exists "Allow all on invoices" on public.invoices;
-drop policy if exists "Allow all on products" on public.products;
-drop policy if exists "Allow all on customers" on public.customers;
-drop policy if exists "Allow all on settings" on public.settings;
-
+-- Revoke all access from anonymous callers across every table
+revoke all on public.authorized_users from anon, authenticated;
 revoke all on public.invoices from anon;
 revoke all on public.products from anon;
 revoke all on public.customers from anon;
 revoke all on public.settings from anon;
 
--- Deliberately create no permissive policy here. With RLS enabled, all direct
--- browser access is denied until a properly authenticated, tenant-scoped policy
--- is installed. This is the safe default for financial and customer data.
+-- Grant minimum required privileges to authenticated role (RLS enforces row-level authorization)
+grant select on public.authorized_users to authenticated;
+grant select, insert, update, delete on public.invoices to authenticated;
+grant select, insert, update, delete on public.products to authenticated;
+grant select, insert, update, delete on public.customers to authenticated;
+grant select, insert, update, delete on public.settings to authenticated;
+
+-- Remove any legacy permissive policies
+drop policy if exists "Allow all on invoices" on public.invoices;
+drop policy if exists "Allow all on products" on public.products;
+drop policy if exists "Allow all on customers" on public.customers;
+drop policy if exists "Allow all on settings" on public.settings;
+
+-- Authorized users: each signed-in non-anonymous user may read only their own row
+drop policy if exists "Users read own allowlist entry" on public.authorized_users;
+create policy "Users read own allowlist entry"
+on public.authorized_users
+for select
+to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and email = lower((select auth.jwt() ->> 'email'))
+);
+
+-- Helper expression repeated inline (no SECURITY DEFINER needed; never uses user_metadata or auth.role()):
+-- Active staff/admin check: role in ('super_admin', 'admin', 'cashier', 'operator')
+-- Admin-only check: role in ('super_admin', 'admin')
+
+-- 1. Invoices policies
+drop policy if exists "Authorized staff read invoices" on public.invoices;
+create policy "Authorized staff read invoices"
+on public.invoices for select to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff insert invoices" on public.invoices;
+create policy "Authorized staff insert invoices"
+on public.invoices for insert to authenticated
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff update invoices" on public.invoices;
+create policy "Authorized staff update invoices"
+on public.invoices for update to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+)
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff delete invoices" on public.invoices;
+create policy "Authorized staff delete invoices"
+on public.invoices for delete to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+-- 2. Products policies
+drop policy if exists "Authorized staff read products" on public.products;
+create policy "Authorized staff read products"
+on public.products for select to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff insert products" on public.products;
+create policy "Authorized staff insert products"
+on public.products for insert to authenticated
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff update products" on public.products;
+create policy "Authorized staff update products"
+on public.products for update to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+)
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff delete products" on public.products;
+create policy "Authorized staff delete products"
+on public.products for delete to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+-- 3. Customers policies
+drop policy if exists "Authorized staff read customers" on public.customers;
+create policy "Authorized staff read customers"
+on public.customers for select to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff insert customers" on public.customers;
+create policy "Authorized staff insert customers"
+on public.customers for insert to authenticated
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff update customers" on public.customers;
+create policy "Authorized staff update customers"
+on public.customers for update to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+)
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized staff delete customers" on public.customers;
+create policy "Authorized staff delete customers"
+on public.customers for delete to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+-- 4. Settings policies (staff can read settings & update parties_list; only admins modify global_settings or delete)
+drop policy if exists "Authorized staff read settings" on public.settings;
+create policy "Authorized staff read settings"
+on public.settings for select to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin', 'cashier', 'operator')
+  )
+);
+
+drop policy if exists "Authorized users insert settings" on public.settings;
+create policy "Authorized users insert settings"
+on public.settings for insert to authenticated
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and (
+        au.role in ('super_admin', 'admin')
+        or (key = 'parties_list' and au.role in ('cashier', 'operator'))
+      )
+  )
+);
+
+drop policy if exists "Authorized users update settings" on public.settings;
+create policy "Authorized users update settings"
+on public.settings for update to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and (
+        au.role in ('super_admin', 'admin')
+        or (key = 'parties_list' and au.role in ('cashier', 'operator'))
+      )
+  )
+)
+with check (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and (
+        au.role in ('super_admin', 'admin')
+        or (key = 'parties_list' and au.role in ('cashier', 'operator'))
+      )
+  )
+);
+
+drop policy if exists "Admins delete settings" on public.settings;
+create policy "Admins delete settings"
+on public.settings for delete to authenticated
+using (
+  coalesce((select (auth.jwt() ->> 'is_anonymous')::boolean), false) = false
+  and exists (
+    select 1 from public.authorized_users au
+    where au.email = lower((select auth.jwt() ->> 'email'))
+      and au.is_active = true
+      and au.role in ('super_admin', 'admin')
+  )
+);
+
+-- To add staff/cashiers later (run in Supabase SQL Editor):
+-- insert into public.authorized_users (email, role, is_active)
+-- values ('cashier@example.com', 'cashier', true)
+-- on conflict (email) do update set role = excluded.role, is_active = excluded.is_active;

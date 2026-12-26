@@ -43,6 +43,42 @@ function allowOtpRequest(email) {
   return true;
 }
 
+function allowOtpVerifyAttempt(email) {
+  var cache = CacheService.getScriptCache();
+  var key = "otp_verify_fails_" + Utilities.base64EncodeWebSafe(email).slice(0, 80);
+  var count = parseInt(cache.get(key) || "0", 10);
+  return count < 5;
+}
+
+function recordOtpVerifyFailure(email) {
+  var cache = CacheService.getScriptCache();
+  var key = "otp_verify_fails_" + Utilities.base64EncodeWebSafe(email).slice(0, 80);
+  var count = parseInt(cache.get(key) || "0", 10) + 1;
+  cache.put(key, String(count), 15 * 60);
+  if (count >= 5) {
+    try {
+      PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_" + email);
+      PropertiesService.getScriptProperties().deleteProperty("AUTH_OTP_EXP_" + email);
+    } catch (_) {}
+  }
+}
+
+function clearOtpVerifyFailures(email) {
+  try {
+    CacheService.getScriptCache().remove("otp_verify_fails_" + Utilities.base64EncodeWebSafe(email).slice(0, 80));
+  } catch (_) {}
+}
+
+function escapeHtmlGs(str) {
+  if (str === null || str === undefined) return "";
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#039;");
+}
+
 function constantTimeEquals(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   if (a.length !== b.length) return false;

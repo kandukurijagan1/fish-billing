@@ -130,7 +130,7 @@ function validateAndComputeInvoice(invoiceData, existingInvoices) {
   }
 
   var paidAmount = roundToTwo(inputPaid);
-  if (paymentStatus === "Paid") {
+  if (paymentStatus.toLowerCase() === "paid") {
     paidAmount = grandTotal;
   }
   var balanceDue = roundToTwo(Math.max(0, grandTotal - paidAmount));

@@ -19,8 +19,19 @@ self.addEventListener('activate', event => {
 });
 
 self.addEventListener('fetch', event => {
-  // Network direct passthrough to ensure instant updates
+  const req = event.request;
+  if (!req || req.method !== 'GET') return;
+
+  // Network direct passthrough to ensure instant updates with safe offline fallback
   event.respondWith(
-    fetch(event.request).catch(() => caches.match(event.request))
+    fetch(req).catch(async () => {
+      const cached = await caches.match(req);
+      if (cached) return cached;
+      return new Response('Offline: resource unavailable', {
+        status: 503,
+        statusText: 'Service Unavailable',
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+      });
+    })
   );
 });
