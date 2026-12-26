@@ -13553,6 +13553,52 @@ window.renderRecentBillingSuggestions = function() {
         recentCusts.map(c => `<button type="button" class="btn btn-sm" style="padding:6px 12px;min-height:36px;font-size:12px;border-radius:999px;border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;cursor:pointer;" data-cust-name="${escapeHtml(c.name)}" data-cust-phone="${escapeHtml(c.phone)}" data-cust-addr="${escapeHtml(c.address)}" data-cust-gst="${escapeHtml(c.gstin)}" onclick="if(elements.billBuyerName){elements.billBuyerName.value=this.dataset.custName;elements.billBuyerName.dispatchEvent(new Event('input',{bubbles:true}));elements.billBuyerName.dispatchEvent(new Event('change',{bubbles:true}));}const ph=document.getElementById('bill-buyer-phone');if(ph)ph.value=this.dataset.custPhone||'';const ad=document.getElementById('bill-buyer-address');if(ad)ad.value=this.dataset.custAddr||'';const gs=document.getElementById('bill-buyer-gstin');if(gs)gs.value=this.dataset.custGst||'';">${escapeHtml(c.name)}</button>`).join("")
       : "";
   }
+
+  // Recent Products (last 5 unique billed products from live productsDb)
+  const prodBar = document.getElementById("recent-products-bar");
+  if (prodBar && Array.isArray(invoicesDb) && Array.isArray(productsDb)) {
+    const sortedInv = invoicesDb
+      .filter(inv => {
+        if (!inv || inv.is_deleted || inv.isDeleted) return false;
+        if (inv.is_cancelled || inv.isCancelled || inv.cancelled || inv.details?.is_cancelled || inv.details?.isCancelled || inv.details?.cancelled) return false;
+        return !/cancel/i.test(String(inv.status || inv.paymentStatus || inv.details?.status || ""));
+      })
+      .slice()
+      .sort((a, b) => {
+        const ta = new Date(a.updated_at || a.updatedAt || a.created_at || a.invoiceDate || a.date || 0).getTime() || 0;
+        const tb = new Date(b.updated_at || b.updatedAt || b.created_at || b.invoiceDate || b.date || 0).getTime() || 0;
+        return tb - ta;
+      });
+    const seenProd = new Set();
+    const recentProds = [];
+    for (let i = 0; i < sortedInv.length && recentProds.length < 5; i++) {
+      const inv = sortedInv[i];
+      const items = Array.isArray(inv.items) ? inv.items : (Array.isArray(inv.details?.items) ? inv.details.items : []);
+      for (let j = 0; j < items.length && recentProds.length < 5; j++) {
+        const it = items[j];
+        if (!it) continue;
+        const pid = it.productId || it.product_id || it.id || "";
+        const pname = String(it.name || it.description || it.itemName || "").trim();
+        const master = (pid ? productsDb.find(p => p && String(p.id) === String(pid)) : null)
+          || productsDb.find(p => p && p.name && p.name.toLowerCase() === pname.toLowerCase());
+        if (!master || master.is_deleted || master.isDeleted || String(master.status || "").toLowerCase() === "inactive") continue;
+        const key = `id:${master.id}`;
+        if (seenProd.has(key)) continue;
+        seenProd.add(key);
+        recentProds.push({
+          id: master.id,
+          name: master.name,
+          price: Number(master.price ?? master.salePrice ?? master.rate ?? 0) || 0,
+          gst: Number(master.gstRate ?? master.gst ?? 0) || 0,
+          stock: Number(master.stock ?? master.quantity ?? 0) || 0
+        });
+      }
+    }
+    prodBar.innerHTML = recentProds.length
+      ? `<span style="font-size:11px;font-weight:700;color:#64748b;align-self:center;">Recent Products:</span>` +
+        recentProds.map(p => `<button type="button" class="btn btn-sm" style="padding:6px 12px;min-height:36px;font-size:12px;border-radius:999px;border:1px solid #bfdbfe;background:#eff6ff;color:#1e3a8a;cursor:pointer;" data-prod-id="${escapeHtml(p.id)}" data-prod-name="${escapeHtml(p.name)}" onclick="if(typeof selectProductById==='function'){selectProductById(this.dataset.prodId);}else{const inp=document.getElementById('bill-item-search')||document.getElementById('bill-item-name')||document.querySelector('[placeholder*=\"product\" i]');if(inp){inp.value=this.dataset.prodName;inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new Event('change',{bubbles:true}));inp.focus();}}">${escapeHtml(p.name)} • ₹${escapeHtml(String(p.price))} (${p.stock})</button>`).join("")
+      : "";
+  }
 };
 
 window.openQuickRecordPayment = function() {
