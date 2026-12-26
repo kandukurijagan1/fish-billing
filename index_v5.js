@@ -3593,12 +3593,15 @@ function syncDatabaseToServer(type, data) {
     // ⚡ Direct Supabase PostgreSQL Cloud Sync (<50ms) with guaranteed outbox fallback
     if (window.SupabaseDB && window.SupabaseDB.isConfigured()) {
       if (typeof window.persistInvoiceAtomicOrUpsert === 'function') {
-        window.persistInvoiceAtomicOrUpsert(data);
+        return window.persistInvoiceAtomicOrUpsert(data);
       } else {
-        window.persistWithOutbox(window.SupabaseDB.upsertInvoice(data), "save_invoice", { invoice: data }, "invoice");
+        return window.persistWithOutbox(window.SupabaseDB.upsertInvoice(data), "save_invoice", { invoice: data }, "invoice");
       }
     } else {
-      pushDirectToGoogleDatabase(action, payload);
+      return Promise.resolve(pushDirectToGoogleDatabase(action, payload)).then(
+        () => ({ ok: true, status: "confirmed", synced: true }),
+        () => ({ ok: false, status: "failed" })
+      );
     }
   } else if (type === "products") {
     action = "save_products";
@@ -13507,6 +13510,8 @@ window.updateInvoiceSuccessSyncStatus = function(status, invoiceId) {
     syncEl.textContent = "Saved & synced to cloud";
   } else if (status === "offline" || status === "queued") {
     syncEl.textContent = "Saved on this device — pending cloud sync";
+  } else if (status === "uncertain") {
+    syncEl.textContent = "Saved locally — confirmation pending (do not duplicate)";
   } else if (status === "failed") {
     syncEl.textContent = "Sync failed — please retry when online";
   } else {
