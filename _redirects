@@ -1,3 +1,8 @@
+/api/gas-backup                 https://script.google.com/macros/s/AKfycby52NiDdNty-3ompHSvxsKDreon62mgTtNkORhdRenjsubqXGgO5OlIttER3x6W96Skzg/exec  200!
+/.env                           /index.html                     404!
+/.env.*                         /index.html                     404!
+/.git/*                         /index.html                     404!
+/data/*                         /index.html                     404!
 /robots.txt                     /robots.txt                     200
 /sitemap.xml                    /sitemap.xml                    200
 /googledc3cb7e993062d30.html    /googledc3cb7e993062d30.html    200
