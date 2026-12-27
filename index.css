@@ -15019,3 +15019,19 @@ body.demo-mode-active .demo-billing-message-card {
     grid-template-columns: 1fr 1fr !important;
   }
 }
+
+/* Keep Lock button visible on mobile top header (v5.115.0) */
+@media (max-width: 768px) {
+  #btn-lock-session,
+  .lock-session-btn,
+  .header-lock-btn,
+  button[title*="Lock" i] {
+    display: inline-flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    min-width: 34px !important;
+    min-height: 34px !important;
+    padding: 6px 8px !important;
+    flex-shrink: 0 !important;
+  }
+}
