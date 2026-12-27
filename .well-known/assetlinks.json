@@ -1,0 +1,8 @@
+[{
+      "relation": ["delegate_permission/common.handle_all_urls"],
+      "target": {
+        "namespace": "android_app",
+        "package_name": "app.netlify.aaryanaqua.twa",
+        "sha256_cert_fingerprints": ["CB:1C:91:66:B6:B0:15:AD:ED:62:46:DA:20:C6:E3:62:05:E4:A6:B6:83:E0:31:4A:FE:E9:71:23:4B:3D:80:EC"]
+      }
+    }]
