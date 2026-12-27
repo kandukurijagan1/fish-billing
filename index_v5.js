@@ -7564,6 +7564,9 @@ window.switchTab = function(tabName) {
   if (tabName === "customers" && typeof window.renderCustomersIntelligencePanel === "function") {
     setTimeout(() => { try { window.renderCustomersIntelligencePanel(); } catch (_) {} }, 0);
   }
+  if (tabName === "settings" && typeof window.renderAdminLoginReportPanel === "function") {
+    setTimeout(() => { try { window.renderAdminLoginReportPanel(); } catch (_) {} }, 0);
+  }
   // Customer role restriction
   if (currentRole === "customer" && ["billing", "products", "parties", "reports", "settings"].includes(tabName)) {
     if (typeof showFloatingToast === 'function') {
@@ -13530,6 +13533,53 @@ window.generateAndPrintThermal = function(btnEl) {
 let lastSavedInvoiceRecord = null;
 let invoiceModalAutoTimer = null;
 let invoiceModalAutoRemaining = 3;
+
+window.renderAdminLoginReportPanel = function() {
+  const host = document.getElementById("admin-login-activity-panel");
+  if (!host) return;
+  const isMain = sessionStorage.getItem("is_main_admin") === "true" ||
+    (typeof window.isMainAdminEmail === "function" && window.isMainAdminEmail(sessionStorage.getItem("current_user_email") || ""));
+  if (!isMain) { host.style.display = "none"; host.innerHTML = ""; return; }
+  const users = (typeof window.getAuthorizedUsersList === "function") ? window.getAuthorizedUsersList() : [];
+  const activity = window.userActivityMap || {};
+  let liveTabs = {};
+  try { liveTabs = window._userLiveTabMap || JSON.parse(localStorage.getItem("aaryan_user_live_tabs") || "{}"); } catch (_) {}
+  const rowsHtml = users.map(u => {
+    const email = String(u.email || "").toLowerCase().trim();
+    const act = activity[email] || {};
+    const rawTs = act.last_login || act.lastLogin || u.lastLogin || "";
+    let ist = "Never";
+    if (rawTs) {
+      const d = new Date(rawTs);
+      ist = isNaN(d.getTime()) ? String(rawTs) : d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+    }
+    const pg = liveTabs[email] || "—";
+    return `<tr style="border-bottom:1px solid #e2e8f0;">
+      <td style="padding:8px 10px;font-weight:700;color:#0f172a;">${escapeHtml(u.name || email.split("@")[0])}</td>
+      <td style="padding:8px 10px;color:#334155;font-size:12px;">${escapeHtml(email)}</td>
+      <td style="padding:8px 10px;font-size:12px;">${escapeHtml(u.role || "customer")}</td>
+      <td style="padding:8px 10px;font-size:12px;color:#0f766e;">${escapeHtml(ist)}</td>
+      <td style="padding:8px 10px;font-size:12px;font-weight:700;color:#0284c7;">${pg !== "—" ? "● " + escapeHtml(pg) : "—"}</td>
+    </tr>`;
+  }).join("");
+  host.style.display = "block";
+  host.innerHTML = `<div style="background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px;padding:12px;overflow-x:auto;">
+    <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:8px;">
+      <strong style="font-size:13px;color:#0f172a;">Live User Login &amp; Page Activity Report (Main Admin Only)</strong>
+      <button type="button" onclick="window.renderAdminLoginReportPanel()" style="border:1px solid #cbd5e1;background:#fff;border-radius:6px;padding:4px 10px;font-size:11.5px;font-weight:700;cursor:pointer;">Refresh</button>
+    </div>
+    <table style="width:100%;border-collapse:collapse;font-size:12.5px;background:#fff;border-radius:8px;overflow:hidden;">
+      <thead><tr style="background:#e2e8f0;text-align:left;">
+        <th style="padding:8px 10px;">Name</th>
+        <th style="padding:8px 10px;">Email</th>
+        <th style="padding:8px 10px;">Role</th>
+        <th style="padding:8px 10px;">Last Login (IST)</th>
+        <th style="padding:8px 10px;">Current Page</th>
+      </tr></thead>
+      <tbody>${rowsHtml || `<tr><td colspan="5" style="padding:10px;color:#64748b;">No users found.</td></tr>`}</tbody>
+    </table>
+  </div>`;
+};
 
 window.exportAdminLoginReportCsv = function() {
   const isMain = sessionStorage.getItem("is_main_admin") === "true" ||
