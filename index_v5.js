@@ -7545,6 +7545,19 @@ window.switchTab = function(tabName) {
     tabName = "billing";
   }
 
+  // Track current user's active tab for Settings -> Authorized Users live page visibility
+  try {
+    const _curEmail = (sessionStorage.getItem("current_user_email") || "").toLowerCase().trim();
+    if (_curEmail) {
+      window._userLiveTabMap = window._userLiveTabMap || {};
+      const _labels = { dashboard: "Dashboard", billing: "GST Billing", history: "Invoice History", products: "Products", parties: "Parties", customers: "Customers", reports: "Reports", settings: "Settings" };
+      window._userLiveTabMap[_curEmail] = _labels[tabName] || tabName;
+      try { localStorage.setItem("aaryan_user_live_tabs", JSON.stringify(window._userLiveTabMap)); } catch (_) {}
+      if (typeof broadcastInterTabEvent === "function") {
+        broadcastInterTabEvent("USER_PAGE_CHANGE", { email: _curEmail, page: window._userLiveTabMap[_curEmail] });
+      }
+    }
+  } catch (_) {}
   if (tabName === "billing" && typeof window.renderRecentBillingSuggestions === "function") {
     setTimeout(() => { try { window.renderRecentBillingSuggestions(); } catch (_) {} }, 0);
   }
@@ -23018,6 +23031,13 @@ window.renderUserManagerTable = function() {
             <div>
               <div style="font-weight: 700; color: #0f172a; font-size: 13px; line-height: 1.2;">${escapeHtml(cleanDisplayName)}</div>
               ${roleSubtitle}
+              ${(() => {
+                try {
+                  const _map = window._userLiveTabMap || JSON.parse(localStorage.getItem("aaryan_user_live_tabs") || "{}");
+                  const _pg = _map[String(email || "").toLowerCase().trim()];
+                  return _pg ? `<div style="font-size:10.5px;color:#0284c7;font-weight:700;margin-top:2px;">● On: ${escapeHtml(_pg)}</div>` : '';
+                } catch (_) { return ''; }
+              })()}
             </div>
           </div>
         </td>
