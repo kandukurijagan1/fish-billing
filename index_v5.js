@@ -5099,6 +5099,15 @@ window._handleSupabaseRealtimeEvent = function(event) {
 
     // 5. USER LOGIN ACTIVITY STREAM (live Last Login timestamp update across devices!)
     else if (table === 'user_activity') {
+      if (eventType === 'PAGE' && newRow && newRow.email && newRow.page) {
+        const em = String(newRow.email).toLowerCase().trim();
+        window._userLiveTabMap = window._userLiveTabMap || {};
+        window._userLiveTabMap[em] = String(newRow.page);
+        try { localStorage.setItem("aaryan_user_live_tabs", JSON.stringify(window._userLiveTabMap)); } catch (_) {}
+        if (typeof window.renderAdminLoginReportPanel === 'function') window.renderAdminLoginReportPanel();
+        if (typeof window.renderUserManagerTable === 'function') window.renderUserManagerTable();
+        return;
+      }
       const map = (typeof window._getUserActivityMap === 'function') ? window._getUserActivityMap() : {};
       const row = newRow || oldRow;
       if (eventType === 'DELETE') {
@@ -7555,6 +7564,16 @@ window.switchTab = function(tabName) {
       try { localStorage.setItem("aaryan_user_live_tabs", JSON.stringify(window._userLiveTabMap)); } catch (_) {}
       if (typeof broadcastInterTabEvent === "function") {
         broadcastInterTabEvent("USER_PAGE_CHANGE", { email: _curEmail, page: window._userLiveTabMap[_curEmail] });
+      }
+      if (window.SupabaseDB && typeof window.SupabaseDB.broadcastMutation === "function") {
+        try {
+          window.SupabaseDB.broadcastMutation({
+            table: "user_activity",
+            eventType: "PAGE",
+            id: _curEmail,
+            newRow: { email: _curEmail, page: window._userLiveTabMap[_curEmail], updated_at: new Date().toISOString() }
+          });
+        } catch (_) {}
       }
     }
   } catch (_) {}
