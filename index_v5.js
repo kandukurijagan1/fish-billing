@@ -13563,7 +13563,13 @@ window.renderAdminLoginReportPanel = function() {
   const activity = window.userActivityMap || {};
   let liveTabs = {};
   try { liveTabs = window._userLiveTabMap || JSON.parse(localStorage.getItem("aaryan_user_live_tabs") || "{}"); } catch (_) {}
-  const rowsHtml = users.map(u => {
+  const rowsHtml = users.slice().sort((a, b) => {
+    const ea = String(a.email || "").toLowerCase().trim();
+    const eb = String(b.email || "").toLowerCase().trim();
+    const ta = new Date((activity[ea]?.last_login || activity[ea]?.lastLogin || a.lastLogin || 0)).getTime() || 0;
+    const tb = new Date((activity[eb]?.last_login || activity[eb]?.lastLogin || b.lastLogin || 0)).getTime() || 0;
+    return tb - ta;
+  }).map(u => {
     const email = String(u.email || "").toLowerCase().trim();
     const act = activity[email] || {};
     const rawTs = act.last_login || act.lastLogin || u.lastLogin || "";
@@ -13572,13 +13578,14 @@ window.renderAdminLoginReportPanel = function() {
       const d = new Date(rawTs);
       ist = isNaN(d.getTime()) ? String(rawTs) : d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
     }
-    const pg = liveTabs[email] || "—";
+    const rawPg = liveTabs[email];
+    const pg = rawPg ? (typeof rawPg === "object" ? rawPg.page : rawPg) : "—";
     return `<tr style="border-bottom:1px solid #e2e8f0;">
       <td style="padding:8px 10px;font-weight:700;color:#0f172a;">${escapeHtml(u.name || email.split("@")[0])}</td>
       <td style="padding:8px 10px;color:#334155;font-size:12px;">${escapeHtml(email)}</td>
       <td style="padding:8px 10px;font-size:12px;">${escapeHtml(u.role || "customer")}</td>
       <td style="padding:8px 10px;font-size:12px;color:#0f766e;">${escapeHtml(ist)}</td>
-      <td style="padding:8px 10px;font-size:12px;font-weight:700;color:#0284c7;">${pg !== "—" ? "● " + escapeHtml(pg) : "—"}</td>
+      <td style="padding:8px 10px;font-size:12px;font-weight:700;color:#0284c7;">${pg !== "—" ? "● " + escapeHtml(pg) : "No recent page"}</td>
     </tr>`;
   }).join("");
   host.style.display = "block";
