@@ -1,5 +1,5 @@
 // Aaryan Aqua Needs - Cache-Busting Purge Service Worker
-const CACHE_NAME = 'aaryan-aqua-v5.113.0-mobile-fit';
+const CACHE_NAME = 'aaryan-aqua-v5.114.0-auto-update-banner';
 
 self.addEventListener('install', event => {
   self.skipWaiting();

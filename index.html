@@ -11531,6 +11531,47 @@
     </div>
   </div>
 
+  <script>
+    (function() {
+      if (!('serviceWorker' in navigator)) return;
+      let refreshing = false;
+      function showUpdateBanner(reg) {
+        if (document.getElementById('aaryan-update-banner')) return;
+        const bar = document.createElement('div');
+        bar.id = 'aaryan-update-banner';
+        bar.style.cssText = 'position:fixed;bottom:16px;left:50%;transform:translateX(-50%);z-index:2147483647;background:#0f172a;color:#fff;padding:10px 14px;border-radius:12px;box-shadow:0 12px 30px rgba(15,23,42,.35);display:flex;align-items:center;gap:12px;font-family:inherit;font-size:13px;font-weight:600;max-width:92vw;';
+        bar.innerHTML = '<span>🚀 New version available</span><button type="button" id="aaryan-update-now-btn" style="background:#10b981;color:#fff;border:none;border-radius:8px;padding:6px 12px;font-weight:800;cursor:pointer;white-space:nowrap;">Update Now</button>';
+        document.body.appendChild(bar);
+        document.getElementById('aaryan-update-now-btn').onclick = function() {
+          if (reg.waiting) reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          else window.location.reload();
+        };
+      }
+      navigator.serviceWorker.addEventListener('controllerchange', function() {
+        if (refreshing) return;
+        refreshing = true;
+        window.location.reload();
+      });
+      window.addEventListener('load', function() {
+        navigator.serviceWorker.register('./sw.js').then(function(reg) {
+          if (reg.waiting) showUpdateBanner(reg);
+          reg.addEventListener('updatefound', function() {
+            const nw = reg.installing;
+            if (!nw) return;
+            nw.addEventListener('statechange', function() {
+              if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+                showUpdateBanner(reg);
+              }
+            });
+          });
+          setInterval(function() { reg.update().catch(function(){}); }, 15 * 60 * 1000);
+          document.addEventListener('visibilitychange', function() {
+            if (document.visibilityState === 'visible') reg.update().catch(function(){});
+          });
+        }).catch(function(){});
+      });
+    })();
+  </script>
 </body>
 
 </html>
