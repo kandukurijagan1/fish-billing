@@ -13574,14 +13574,18 @@ window.renderAdminLoginReportPanel = function() {
     const act = activity[email] || {};
     const rawTs = act.last_login || act.lastLogin || u.lastLogin || "";
     let ist = "Never";
+    let statusBadge = `<span style="background:#f1f5f9;color:#475569;font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;margin-left:6px;">Offline</span>`;
     if (rawTs) {
       const d = new Date(rawTs);
       ist = isNaN(d.getTime()) ? String(rawTs) : d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+      if (!isNaN(d.getTime()) && (Date.now() - d.getTime()) < 15 * 60 * 1000) {
+        statusBadge = `<span style="background:#dcfce7;color:#166534;font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;margin-left:6px;">● Active</span>`;
+      }
     }
     const rawPg = liveTabs[email];
     const pg = rawPg ? (typeof rawPg === "object" ? rawPg.page : rawPg) : "—";
     return `<tr style="border-bottom:1px solid #e2e8f0;">
-      <td style="padding:8px 10px;font-weight:700;color:#0f172a;">${escapeHtml(u.name || email.split("@")[0])}</td>
+      <td style="padding:8px 10px;font-weight:700;color:#0f172a;">${escapeHtml(u.name || email.split("@")[0])}${statusBadge}</td>
       <td style="padding:8px 10px;color:#334155;font-size:12px;">${escapeHtml(email)}</td>
       <td style="padding:8px 10px;font-size:12px;">${escapeHtml(u.role || "customer")}</td>
       <td style="padding:8px 10px;font-size:12px;color:#0f766e;">${escapeHtml(ist)}</td>
@@ -13832,7 +13836,7 @@ window.renderRecentBillingSuggestions = function() {
     }
     prodBar.innerHTML = recentProds.length
       ? `<span style="font-size:11px;font-weight:700;color:#64748b;align-self:center;">Recent Products:</span>` +
-        recentProds.map(p => `<button type="button" class="btn btn-sm" style="padding:6px 12px;min-height:36px;font-size:12px;border-radius:999px;border:1px solid #bfdbfe;background:#eff6ff;color:#1e3a8a;cursor:pointer;" data-prod-id="${escapeHtml(p.id)}" data-prod-name="${escapeHtml(p.name)}" onclick="if(typeof window.selectSmartProduct==='function'){window.selectSmartProduct(this.dataset.prodId);}else{const inp=document.getElementById('smart-product-search');if(inp){inp.value=this.dataset.prodName;inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new Event('change',{bubbles:true}));inp.focus();}}">${escapeHtml(p.name)} • ₹${escapeHtml(String(p.price))} (${p.stock})</button>`).join("")
+        recentProds.map(p => `<button type="button" class="btn btn-sm" style="padding:6px 12px;min-height:36px;font-size:12px;border-radius:999px;border:1px solid #bfdbfe;background:#eff6ff;color:#1e3a8a;cursor:pointer;" data-prod-id="${escapeHtml(p.id)}" data-prod-name="${escapeHtml(p.name)}" onclick="if(typeof window.selectSmartProduct==='function'){window.selectSmartProduct(this.dataset.prodId);setTimeout(()=>{const q=document.getElementById('smart-product-qty');if(q){q.focus();q.select&&q.select();}},40);}else{const inp=document.getElementById('smart-product-search');if(inp){inp.value=this.dataset.prodName;inp.dispatchEvent(new Event('input',{bubbles:true}));inp.dispatchEvent(new Event('change',{bubbles:true}));inp.focus();}}">${escapeHtml(p.name)} • ₹${escapeHtml(String(p.price))} (${p.stock})</button>`).join("")
       : "";
   }
 };
