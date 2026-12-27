@@ -1118,19 +1118,21 @@
 
         const invoices = (data || []).map(row => this.rowToInvoice(row)).filter(Boolean);
 
-        // Hydrate authoritative individual payment receipts from public.payment_receipts
+        // Hydrate authoritative individual payment receipts only for invoices with paidAmount > 0 (faster load/sync)
         if (invoices.length > 0 && typeof this.fetchCustomerPaymentReceipts === "function") {
-          const invIds = invoices.map(inv => inv.id).filter(Boolean);
-          const rcptRes = await this.fetchCustomerPaymentReceipts(invIds);
-          if (rcptRes && rcptRes.ok && rcptRes.receiptsByInvoice) {
-            invoices.forEach(inv => {
-              const rows = rcptRes.receiptsByInvoice[String(inv.id)];
-              if (Array.isArray(rows) && rows.length > 0) {
-                inv.paymentHistory = rows;
-                inv._receiptsLoaded = true;
-                if (inv.details) inv.details.paymentHistory = rows;
-              }
-            });
+          const paidInvIds = invoices.filter(inv => inv && inv.id && Number(inv.paidAmount || inv.details?.paidAmount || 0) > 0).map(inv => inv.id);
+          if (paidInvIds.length > 0) {
+            const rcptRes = await this.fetchCustomerPaymentReceipts(paidInvIds);
+            if (rcptRes && rcptRes.ok && rcptRes.receiptsByInvoice) {
+              invoices.forEach(inv => {
+                const rows = rcptRes.receiptsByInvoice[String(inv.id)];
+                if (Array.isArray(rows) && rows.length > 0) {
+                  inv.paymentHistory = rows;
+                  inv._receiptsLoaded = true;
+                  if (inv.details) inv.details.paymentHistory = rows;
+                }
+              });
+            }
           }
         }
 
