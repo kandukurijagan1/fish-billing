@@ -13531,6 +13531,43 @@ let lastSavedInvoiceRecord = null;
 let invoiceModalAutoTimer = null;
 let invoiceModalAutoRemaining = 3;
 
+window.exportAdminLoginReportCsv = function() {
+  const isMain = sessionStorage.getItem("is_main_admin") === "true" ||
+    (typeof window.isMainAdminEmail === "function" && window.isMainAdminEmail(sessionStorage.getItem("current_user_email") || ""));
+  if (!isMain) {
+    if (typeof showFloatingToast === "function") showFloatingToast("Only Main Admin can export the login report.", "error", 3500);
+    return;
+  }
+  const users = (typeof window.getAuthorizedUsersList === "function") ? window.getAuthorizedUsersList() : [];
+  const activity = window.userActivityMap || {};
+  let liveTabs = {};
+  try { liveTabs = window._userLiveTabMap || JSON.parse(localStorage.getItem("aaryan_user_live_tabs") || "{}"); } catch (_) {}
+  const esc = (v) => `"${String(v == null ? "" : v).replace(/"/g, '""')}"`;
+  const rows = [["Name", "Email", "Role", "Status", "Last Login (IST)", "Current Page"]];
+  users.forEach(u => {
+    const email = String(u.email || "").toLowerCase().trim();
+    const act = activity[email] || {};
+    const rawTs = act.last_login || act.lastLogin || u.lastLogin || "";
+    let ist = "Never";
+    if (rawTs) {
+      const d = new Date(rawTs);
+      ist = isNaN(d.getTime()) ? String(rawTs) : d.toLocaleString("en-IN", { timeZone: "Asia/Kolkata" });
+    }
+    rows.push([u.name || email.split("@")[0], email, u.role || "customer", u.status || "active", ist, liveTabs[email] || "—"]);
+  });
+  const csv = rows.map(r => r.map(esc).join(",")).join("\r\n");
+  const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `Aaryan_Aqua_Login_Report_${new Date().toISOString().slice(0, 10)}.csv`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1500);
+  if (typeof showFloatingToast === "function") showFloatingToast("Login report exported as CSV.", "success", 3000);
+};
+
 window.setCustomerCreditLimit = function(custKey, custName) {
   let limits = {};
   try { limits = JSON.parse(localStorage.getItem("aaryan_credit_limits") || "{}"); } catch (_) {}
