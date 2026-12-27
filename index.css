@@ -14984,3 +14984,38 @@ body.demo-mode-active .demo-billing-message-card {
     justify-content: center !important;
   }
 }
+
+/* Global Mobile-Fit Refinements (v5.113.0) */
+@media (max-width: 640px) {
+  .content-view,
+  .billing-card-form,
+  .dashboard-hero-card,
+  #customers-intelligence-panel,
+  #admin-login-activity-panel {
+    max-width: 100% !important;
+    box-sizing: border-box !important;
+  }
+  #admin-login-activity-panel > div,
+  #customers-intelligence-panel > div {
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch !important;
+  }
+  #recent-customers-bar,
+  #recent-products-bar {
+    gap: 6px !important;
+  }
+  #recent-customers-bar button,
+  #recent-products-bar button {
+    max-width: 100% !important;
+    white-space: normal !important;
+    text-align: left !important;
+  }
+  input, select, textarea {
+    font-size: 16px !important;
+  }
+}
+@media (max-width: 480px) {
+  #dashboard-quick-actions-bar {
+    grid-template-columns: 1fr 1fr !important;
+  }
+}
