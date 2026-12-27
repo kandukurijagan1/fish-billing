@@ -22,6 +22,7 @@ const PUBLIC_ASSET_ALLOWLIST = [
   'manifest.json',
   'robots.txt',
   'sitemap.xml',
+  '.well-known/assetlinks.json',
   'googledc3cb7e993062d30.html',
   'google680dfb269acaf41d.html',
   'icon-192.png',
